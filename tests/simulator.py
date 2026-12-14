@@ -171,17 +171,23 @@ def main(artifacts, runtime, stdlib):
         (root / 'python/bf2/__init__.py').write_text(BF2)
         (root / 'admin').mkdir()
         admin = root / 'admin/default.py'
-        admin.write_text(ADMIN)
+
+        def write_admin(source):
+            # Python 2 only checks whole seconds when validating a .pyc.
+            # Several fixtures can be written within the same second.
+            admin.with_suffix('.pyc').unlink(missing_ok=True)
+            admin.write_text(source)
 
         def once():
             return subprocess.run([exe, '-once'], cwd=root, timeout=10).returncode
 
+        write_admin(ADMIN)
         assert once() == 0, 'clean run failed'
         assert (root / 'shutdown.txt').exists()
         for stage in ('init', 'update', 'shutdown'):
-            admin.write_text(ADMIN + '\ndef %s():\n    raise RuntimeError("expected")\n' % stage)
+            write_admin(ADMIN + '\ndef %s():\n    raise RuntimeError("expected")\n' % stage)
             assert once() == 1, stage
-        admin.write_text(ADMIN)
+        write_admin(ADMIN)
         for abrupt in (False, True):
             test_debugger(root, exe, dll, abrupt)
         print('Simulator exit codes and both disconnect paths passed.')
