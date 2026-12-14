@@ -105,6 +105,5 @@ int main(int argc, char* argv[])
 	}());
 
 	launcher.dlls(dlls);
-	launcher.run();
-	return 0;
+	return launcher.run();
 }

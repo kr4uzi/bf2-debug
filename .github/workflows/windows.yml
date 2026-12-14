@@ -1,0 +1,78 @@
+name: Windows binaries
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Win32 / Python ${{ matrix.python }}
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['2.3.4', '2.7.18']
+    env:
+      BF2_PY_VERSION: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: python/cpython
+          ref: v${{ matrix.python }}
+          path: cpython
+          sparse-checkout: |
+            Include
+            PC
+            Lib
+          persist-credentials: false
+
+      - name: Prepare CPython headers and vcpkg
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse cpython/Include "python-$env:BF2_PY_VERSION"
+          Copy-Item cpython/PC/pyconfig.h "python-$env:BF2_PY_VERSION/"
+          vcpkg integrate install
+
+      - name: Build the debugger, launcher and simulator
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=x86 -host_arch=x64 || exit /b 1
+          lib /nologo /machine:x86 /def:ci\python-imports.def /out:dice_py.lib || exit /b 1
+          msbuild bf2-debug.sln /m /p:Configuration=Release /p:Platform=x86 /p:BF2_PY_VERSION=%BF2_PY_VERSION% /p:VcpkgTriplet=x86-windows-static /p:OutDir=%CD%\bin\ || exit /b 1
+          mkdir artifacts
+          copy bin\bf2py-debug.dll artifacts\bf2py%BF2_PY_VERSION%-debug.dll || exit /b 1
+          copy bin\launcher.exe artifacts\ || exit /b 1
+          copy bin\debug-test.exe artifacts\ || exit /b 1
+
+      - name: Exercise the simulator and DAP on stock 32-bit CPython
+        if: matrix.python == '2.7.18'
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP 'python27.msi'
+          $dest = Join-Path $env:RUNNER_TEMP 'python27'
+          Invoke-WebRequest https://www.python.org/ftp/python/2.7.18/python-2.7.18.msi -OutFile $msi
+          if ((Get-FileHash $msi).Hash -ne 'D901802E90026E9BAD76B8A81F8DD7E43C7D7E8269D9281C9E9DF7A9C40480A9') {
+            throw 'Unexpected Python MSI checksum'
+          }
+          $process = Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$dest`"" -Wait -PassThru
+          if ($process.ExitCode) { throw "MSI extraction failed ($($process.ExitCode))" }
+          $dll = Get-ChildItem $dest -Recurse -Filter python27.dll | Select-Object -First 1
+          if (!$dll) { throw 'Missing python27.dll' }
+          python tests/simulator.py artifacts $dll.FullName cpython/Lib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bf2-debug-win32-python-${{ matrix.python }}
+          path: artifacts/*
+          if-no-files-found: error

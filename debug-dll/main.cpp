@@ -9,6 +9,7 @@
 #include <print>
 #include <functional>
 #include <map>
+#include "debug_server.h"
 #include "debugger.h"
 #include "output_redirect.h"
 
@@ -20,6 +21,7 @@ auto bf2_PyEval_InitThreads = ::PyEval_InitThreads;
 auto bf2_Py_Finalize = ::Py_Finalize;
 bool forwardOutput = false;
 bf2py::debugger g_debug;
+bf2py::debug_server g_server(g_debug);
 bf2py::output_redirect g_stdout_redirect, g_stderr_redirect;
 
 void output_callback(std::u8string msg) {
@@ -90,7 +92,10 @@ namespace {
 
     PyObject* redirector_write(PyObject* _self, PyObject* text) {
         auto self = static_cast<redirector*>(_self);
-        self->callback(PyString_AS_STRING(text));
+        auto str = PyString_AsString(text);
+        if (!str)
+            return nullptr;
+        self->callback(str);
         Py_RETURN_NONE;
     }
 
@@ -138,24 +143,18 @@ void pyInitialize()
 
             redirect->ob_refcnt = 1;
             redirect->ob_type = &redirector_type;
-            redirect->ob_type->ob_refcnt++;
             redirect->callback = [stream](const char* str) {
                 std::print(stream, "{}", str);
             };
 
             if (PySys_SetObject(const_cast<char*>(name), redirect) != 0) {
                 std::println(stderr, "failed to set sys.{}", name);
-                Py_DECREF(redirect);
             }
+            Py_DECREF(redirect);
         }
     }
     else {
         std::println(stderr, "unable to set python stdout/stderr redirects");
-    }
-
-    if (!bf2py::py_utils::init()) {
-        std::println("failed to initialize py_utils");
-        return;
     }
 
     if (!bf2py::debugger::pyInit()) {
@@ -163,6 +162,7 @@ void pyInitialize()
         return;
     }
 
+    g_server.start();
     g_debug.enable_trace();
 
     // after bf2 calls Py_Initialize() it sets the path variable to ['pylib-2.3.4.zip', 'python', 'mods/bf2/python', 'admin']
@@ -217,8 +217,10 @@ static_assert(std::is_same_v<decltype(bf2_PyEval_InitThreads), decltype(&pyEval_
 
 void pyFinalize()
 {
-    g_debug.stop();
     g_debug.disable_trace();
+    g_server.stop();
+    g_stdout_redirect.stop();
+    g_stderr_redirect.stop();
 
     bf2_Py_Finalize();
 }
@@ -243,8 +245,6 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD dwReason, LPVOID reserved)
         if (cmd.contains(L"+pyDebugForwardOutput=1")) {
             forwardOutput = true;
         }
-
-        g_debug.start();      
 
         DetourRestoreAfterWith();
         DetourTransactionBegin();
@@ -278,7 +278,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD dwReason, LPVOID reserved)
             
             g_stdout_redirect.stop();
             g_stderr_redirect.stop();
-            g_debug.stop();
+            g_debug.detach();
         }
         else {
             commitError = 0;

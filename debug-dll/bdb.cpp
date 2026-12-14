@@ -1,5 +1,8 @@
 #include "bdb.h"
 #include <print>
+#include <algorithm>
+#include <cctype>
+#include <opcode.h>
 #include <filesystem>
 #include <string_view>
 using namespace bf2py;
@@ -84,7 +87,6 @@ bool bdb::enable_trace()
         new (self) bf2PyDebugger();
         self->ob_refcnt = 1;
         self->ob_type = &bf2PyDebuggerType;
-        self->ob_type->ob_refcnt++;
         self->debugger = this;
 
         _pyDebugger = self;
@@ -102,6 +104,9 @@ bool bdb::enable_trace()
 
 bool bdb::enable_thread_trace()
 {
+    if (!_pyDebugger)
+        return false;
+    PyErrorScope errors;
     PyNewRef threadingModule = PyImport_ImportModule((char*)"threading");
     if (!threadingModule) {
         std::println(stderr, "Failed to import threading module");
@@ -109,7 +114,7 @@ bool bdb::enable_thread_trace()
     }
 
     auto threadingDict = PyModule_GetDict(threadingModule);
-    if (!threadingModule) {
+    if (!threadingDict) {
         std::println(stderr, "Failed to get threading module dict");
         return false;
     }
@@ -133,12 +138,11 @@ bool bdb::enable_thread_trace()
 void bdb::disable_trace()
 {
     if (_pyDebugger) {
-		Py_DECREF(_pyDebugger);
-        _pyDebugger = nullptr;
 
         // the debugger might be destructed after Py_Finalize was called,
         // in this case we must not call any more Py* functions
         if (Py_IsInitialized()) {
+            Py_DECREF(_pyDebugger);
             // disable trace on all previously traced threads
             for (auto interpreter = PyInterpreterState_Head(); interpreter; interpreter = PyInterpreterState_Next(interpreter)) {
                 for (auto thread = PyInterpreterState_ThreadHead(interpreter); thread; thread = PyThreadState_Next(thread)) {
@@ -150,6 +154,7 @@ void bdb::disable_trace()
                 }
             }
         }
+        _pyDebugger = nullptr;
     }
 }
 
@@ -159,22 +164,21 @@ std::string bdb::normalize_path(const std::string& filename)
 		return filename;
 	}
 
-	auto path = std::filesystem::absolute(filename).string();
-	std::transform(path.begin(), path.end(), path.begin(), [](auto c) { return std::tolower(c); });
+	auto path = std::filesystem::absolute(filename).lexically_normal().make_preferred().string();
+	std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 	return path;
 }
 
 void bdb::reset()
 {
-    _ignored_frames.clear();
     _step = false;
+    _currentbp = nullptr;
     _stopframe = nullptr;
     _returnframe = nullptr;
 }
 
 void bdb::pause()
 {
-    _ignored_frames.clear();
     set_step();
 }
 
@@ -231,8 +235,7 @@ std::pair<std::deque<std::pair<PyFrameObject*, std::size_t>>, std::size_t> bdb::
 
 int bdb::trace_dispatch(PyFrameObject* frame, int event, PyObject* arg)
 {
-    if (trace_ignore()) {
-        // evaluating a breakpoint condition - always happens recuresively
+    if (_quitting) {
         return 0;
     }
 
@@ -250,11 +253,8 @@ int bdb::trace_dispatch(PyFrameObject* frame, int event, PyObject* arg)
 
 int bdb::dispatch_line(PyFrameObject* frame)
 {
-    if (_ignored_frames.contains(frame)) {
-        return 0;
-    }
-
-    if (stop_here(frame) || break_here(frame)) {
+    // Breakpoints can change while a function is active.
+    if (stop_here(frame) || (!_breaks.empty() && break_here(frame))) {
         user_line(frame);
 
         if (_quitting) {
@@ -268,16 +268,8 @@ int bdb::dispatch_line(PyFrameObject* frame)
 
 int bdb::dispatch_call(PyFrameObject* frame)
 {
-    if (frame->f_back == nullptr) {
-        user_entry(frame);
-    }
-    else if (stop_here(frame) || break_anywhere(frame)) {
+    if (frame->f_back && stop_here(frame))
         user_call(frame);
-    }
-    else {
-        _ignored_frames.insert(frame);
-        return 0;
-    }
 
 	if (_quitting) {
 		raiseException("quitting");
@@ -289,22 +281,13 @@ int bdb::dispatch_call(PyFrameObject* frame)
 
 int bdb::dispatch_return(PyFrameObject* frame, PyObject* arg)
 {
-    // scope_exit doesn't exist yet :(
-    // if the mainframe returns, no saved reference remains valid
-    // the reset must only happen after the scope exists, as we still need to check if we have to break
-    auto resetter = [&](void*) {
-        if (frame->f_back == nullptr) {
-            // return from the main frame = end of the program
-            reset();
-        }
-    };
-    auto reset_guard = std::unique_ptr<void, decltype(resetter)>(nullptr, resetter);
-
-    auto it = _ignored_frames.find(frame);
-    if (it != _ignored_frames.end()) {
-        _ignored_frames.erase(it);
-        return 0;
-    }
+    // A null unique_ptr never calls its deleter. Reset after handling the
+    // return event, including early exits and unwinding.
+    struct reset_guard {
+        bdb& owner;
+        bool root;
+        ~reset_guard() { if (root) owner.reset(); }
+    } guard{*this, !frame->f_back};
 
     if (frame == _returnframe || stop_here(frame)) {
         user_return(frame, arg);
@@ -325,8 +308,8 @@ int bdb::dispatch_return(PyFrameObject* frame, PyObject* arg)
 int bdb::dispatch_exception(PyFrameObject* frame, PyObject* exec)
 {
     if (
-        (_exmode & exception_mode::ALL_EXCEPTIONS)
-        || (_exmode & exception_mode::UNHANDLED_EXCEPTION && !is_cought(frame, exec))
+        _exmode == exception_mode::ALL_EXCEPTIONS
+        || (_exmode == exception_mode::UNHANDLED_EXCEPTION && !has_exception_handler(frame))
         || stop_here(frame)
         ) {
         user_exception(frame, exec);
@@ -384,23 +367,15 @@ bool bdb::break_here(PyFrameObject* frame)
             // Conditional bp.
             // Ignore count applies only to those bpt hits where the
             // condition evaluates to true.
-            _evaling = true;
-            const auto val = PyRun_String(bp->condition.c_str(), Py_eval_input, frame->f_globals, frame->f_locals);
-            _evaling = false;
-            if (!val) {
-                // if eval fails, most conservative
-                // thing is to stop on breakpoint
-                // regardless of ignore count.
-                // Don't delete temporary,
-                // as another hint to user.
-                on_breakpoint_error(*bp, std::format("Error evaluating condition: {}", bp->condition));
-                return false;
-            }
-
-            const auto isTrue = PyObject_IsTrue(val);
+            PyErrorScope errors;
+            PyFrame_FastToLocals(frame);
+            PyNewRef val = PyRun_String(bp->condition.c_str(), Py_eval_input, frame->f_globals, frame->f_locals);
+            const auto isTrue = val ? PyObject_IsTrue(val) : -1;
             if (isTrue == -1) {
-                std::println(stderr, "Error casting value to true: {}", bp->condition);
-                return false;
+                // A bad condition must not leave an error set in the host.
+                on_breakpoint_error(*bp, std::format("Error evaluating condition: {}", bp->condition));
+                _currentbp = &*bp;
+                return true;
             }
 
             if (isTrue == 0) {
@@ -427,29 +402,23 @@ bool bdb::break_here(PyFrameObject* frame)
     return false;
 }
 
-bool bdb::is_cought(PyFrameObject* frame, PyObject* exec)
+bool bdb::has_exception_handler(PyFrameObject* frame) const
 {
+    // Best effort: Python 2.3 reports raises before matching except clauses.
+    // A loop or finally block alone does not catch an exception.
     for (auto f = frame; f; f = f->f_back) {
-        if (f->f_iblock > 0) {
-            return true;
+        for (int i = 0; i < f->f_iblock; ++i) {
+            if (f->f_blockstack[i].b_type == SETUP_EXCEPT)
+                return true;
         }
     }
-
     return false;
-}
-
-bool bdb::break_anywhere(PyFrameObject* frame)
-{
-    const auto filename = canonic(PyString_AsString(frame->f_code->co_filename));
-    auto contains = _breaks.contains(filename);
-    return contains;
 }
 
 void bdb::set_step()
 {
-    // exceptions can also occur in ignored frames, in this case "step into" must clear those
-    _ignored_frames.clear();
     _step = true;
+    _stopframe = nullptr;
     _returnframe = nullptr;
     _quitting = false;
 }
@@ -493,14 +462,4 @@ void bdb::set_break(const std::string& _filename, line_t line, bool temporary, c
 void bdb::set_exception_mode(exception_mode exmode)
 {
     _exmode = exmode;
-}
-
-bdb::exception_mode operator|(bdb::exception_mode lhs, bdb::exception_mode rhs) {
-    using exception_t = std::underlying_type<bdb::exception_mode>::type;
-    return bdb::exception_mode(static_cast<exception_t>(lhs) | static_cast<exception_t>(rhs));
-}
-
-bool operator&(bdb::exception_mode lhs, bdb::exception_mode rhs) {
-    using exception_t = std::underlying_type<bdb::exception_mode>::type;
-    return bdb::exception_mode(static_cast<exception_t>(lhs) & static_cast<exception_t>(rhs)) != bdb::exception_mode::NEVER;
 }

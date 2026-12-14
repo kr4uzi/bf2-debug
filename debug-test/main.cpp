@@ -8,10 +8,13 @@ void signal_handler(int signum) {
 }
 
 int main(int argc, char* argv[]) {
+	bool once = false;
 	std::vector<std::string> dlls;
 	for (int i = 1; i < argc; i++) {
 		auto arg = std::string{ argv[i] };
-		if (arg.starts_with("-inject=")) {
+		if (arg == "-once") {
+			once = true;
+		} else if (arg.starts_with("-inject=")) {
 			dlls.push_back(arg.substr(8));
 		}
 	}
@@ -20,5 +23,5 @@ int main(int argc, char* argv[]) {
 	std::signal(SIGTERM, signal_handler);
 
 	simulator.dlls(dlls);
-	return simulator.run();
+	return simulator.run(once);
 }
