@@ -18,27 +18,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['2.3.4', '2.7.18']
+        include:
+          - python: '2.3.4'
+            revision: dedb2934aa70cd45d3999bc222f1f97575067fe5
+          - python: '2.7.18'
+            revision: 8d21aa21f2cbc6d50aab3f420bb23be1d081dac4
     env:
       BF2_PY_VERSION: ${{ matrix.python }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: python/cpython
-          ref: v${{ matrix.python }}
-          path: cpython
-          sparse-checkout: |
-            Include
-            PC
-            Lib
           persist-credentials: false
 
       - name: Prepare CPython headers and vcpkg
         shell: pwsh
+        env:
+          REVISION: ${{ matrix.revision }}
         run: |
+          # Old Mac utility names in the full 2.3.4 tree are invalid on NTFS.
+          # Extract just the upstream headers and the library used by the test.
+          Invoke-WebRequest "https://github.com/python/cpython/archive/$env:REVISION.tar.gz" -OutFile python.tar.gz
+          New-Item -ItemType Directory cpython | Out-Null
+          $root = "cpython-$env:REVISION"
+          $paths = @("$root/Include", "$root/PC/pyconfig.h")
+          if ($env:BF2_PY_VERSION -eq '2.7.18') { $paths += "$root/Lib" }
+          tar -xzf python.tar.gz -C cpython --strip-components 1 @paths
+          if ($LASTEXITCODE) { throw 'Could not unpack CPython' }
           Copy-Item -Recurse cpython/Include "python-$env:BF2_PY_VERSION"
           Copy-Item cpython/PC/pyconfig.h "python-$env:BF2_PY_VERSION/"
           vcpkg integrate install
@@ -71,7 +76,7 @@ jobs:
           if (!$dll) { throw 'Missing python27.dll' }
           python tests/simulator.py artifacts $dll.FullName cpython/Lib
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bf2-debug-win32-python-${{ matrix.python }}
           path: artifacts/*
