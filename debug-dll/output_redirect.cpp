@@ -2,6 +2,7 @@
 #include "output_redirect.h"
 #include <string.h>
 #include <format>
+#include <vector>
 
 #ifdef _WIN32
 #include <io.h>
@@ -58,7 +59,7 @@ bool output_redirect::start(std::FILE* out)
 #ifdef _WIN32
     if (::pipe(pipe_fd, 4096, _O_BINARY) == -1) {
 #else
-    if (::pipe(pipe_fd) {
+    if (::pipe(pipe_fd) == -1) {
 #endif
         ::close(_out_alias_fd);
         _err_callback(last_error_message());

@@ -47,12 +47,27 @@ namespace bf2py {
 	public:
 		PyNewRef(PyObject* ptr = nullptr) : _ptr(ptr) {}
 		PyNewRef& operator=(PyObject* ptr) { _ptr.reset(ptr); return *this; }
+		PyObject* get() const { return _ptr.get(); }
+		static PyNewRef borrow(PyObject* ptr) {
+			Py_XINCREF(ptr);
+			return PyNewRef(ptr);
+		}
 		operator bool() { return _ptr.operator bool(); }
 		operator PyObject* () { return _ptr.get(); }
 	};
 
+	// Trace callbacks must leave any exception belonging to the host intact.
+	class PyErrorScope {
+		PyObject *type, *value, *traceback;
+	public:
+		PyErrorScope() { PyErr_Fetch(&type, &value, &traceback); }
+		~PyErrorScope() { PyErr_Restore(type, value, traceback); }
+		PyErrorScope(const PyErrorScope&) = delete;
+		PyErrorScope& operator=(const PyErrorScope&) = delete;
+	};
+
 	struct py_call_result {
-		PyObject* result;
+		PyNewRef result;
 		std::u8string out;
 		std::u8string err;
 	};
@@ -60,7 +75,7 @@ namespace bf2py {
 	struct py_utils {
 		static std::expected<py_call_result, std::u8string> call(std::function<PyObject* ()> callback);
 		static std::string dis(PyCodeObject* co, int lasti = -1);
-		static bool init();
+		static std::string string(PyObject* value, bool repr = false);
 	};
 }
 

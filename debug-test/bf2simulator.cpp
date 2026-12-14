@@ -34,7 +34,7 @@ void bf2simulator::stop()
 	_running = false;
 }
 
-int bf2simulator::run()
+int bf2simulator::run(bool once)
 {
 	if (_running) {
 		return -1;
@@ -60,18 +60,11 @@ int bf2simulator::run()
 	::AllocConsole();
 #endif
 
-	if (!PythonHost_initialize()) {
-		std::println("failed to initialize python");
-		return 1;
-	}
-
-	if (!PythonHost_initializeAdminMod()) {
-		std::println("failed to initialize admin module");
-		return 1;
-	}	
-
 	int exitCode = 0;
-	while (_running) {
+	if (!PythonHost_initialize() || !PythonHost_initializeAdminMod())
+		exitCode = 1;
+
+	while (!exitCode && _running) {
 		Py_BEGIN_ALLOW_THREADS
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		Py_END_ALLOW_THREADS
@@ -83,9 +76,11 @@ int bf2simulator::run()
 			exitCode = 1;
 			break;
 		}
+		if (once)
+			break;
 	}
 
-	if (PythonHost_shutdown()) {
+	if (!PythonHost_shutdown()) {
 		exitCode = 1;
 	}
 
@@ -101,12 +96,11 @@ bool bf2simulator::PythonHost_initialize()
 	// Note: BF2 uses PyRun_SimpleString and *not* PySys_SetPath
 	auto pathCommand = std::format("import sys\nsys.path = ['pylib-2.3.4.zip', 'python', 'mods/{}/python', 'admin']", _mod);
 	if (PyRun_SimpleString(pathCommand.c_str())) {
-		PyErr_Print();
+		return false;
 	}
 
-	if (!createHostModule()) {
-		PyErr_Print();
-	}
+	if (!createHostModule())
+		return false;
 
 	PyNewRef bf2Module = PyImport_ImportModule((char*)"bf2");
 	if (!bf2Module) {
@@ -158,7 +152,7 @@ bool bf2simulator::PythonHost_initializeAdminMod()
 	}
 
 	auto adminDict = PyModule_GetDict(adminModule);
-	if (!adminModule) {
+	if (!adminDict) {
 		std::println("Failed to import admin module: no dict");
 		return false;
 	}
@@ -285,7 +279,7 @@ bool bf2simulator::createHostModule()
 		{ }
 	};
 
-	const auto bf2pyAPIVersion = 1012;
+	const auto bf2pyAPIVersion = PYTHON_API_VERSION;
 	auto hostInitRes = Py_InitModule4((char*)"host", host_methods, nullptr, nullptr, bf2pyAPIVersion);
 	if (hostInitRes == nullptr) {
 		std::println("Failed to initialize host module");

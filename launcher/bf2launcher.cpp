@@ -128,6 +128,7 @@ namespace {
 		}
 
 		SymCleanup(hProcess);
+		CloseHandle(hProcess);
 	}
 }
 #endif
@@ -201,7 +202,6 @@ int launcher::run()
 	DEBUG_EVENT debugEvent;
 	std::wstring lastMessage;
 	std::size_t repCount = 0;
-	auto skipException = false;
 	// WaitForSingleObject(pi.hProcess, INFINITE);
 	while (WaitForDebugEvent(&debugEvent, INFINITE)) {
 		DWORD continueEvent = DBG_CONTINUE;
@@ -209,6 +209,8 @@ int launcher::run()
 		std::wstring message;
 		if (event == EXCEPTION_DEBUG_EVENT) {
 			auto code = debugEvent.u.Exception.ExceptionRecord.ExceptionCode;
+			if (code != EXCEPTION_BREAKPOINT)
+				continueEvent = DBG_EXCEPTION_NOT_HANDLED;
 
 			if (code == EXCEPTION_BREAKPOINT) {
 				message = L"breakpoint => continuing";
@@ -225,25 +227,10 @@ int launcher::run()
 					CloseHandle(hThread);
 				}
 
-				if (!skipException) {
-					auto selection = ::MessageBoxA(nullptr, "Access Violation Exception caught!\nContinue?", "Debugger Exception", MB_ABORTRETRYIGNORE | MB_ICONWARNING | MB_DEFBUTTON2);
-					if (selection == IDABORT) {
-						::TerminateProcess(pi.hProcess, 0);
-						break;
-					} else if (selection == IDRETRY) {
-						continueEvent = DBG_EXCEPTION_HANDLED;
-					}
-					else if (selection == IDIGNORE) {
-						continueEvent = DBG_EXCEPTION_HANDLED;
-						skipException = false; // do not skip next exceptions
-					}
-				}
-				else {
-					message = std::format(L"Access Violation Exception caught in PID: {}, Code: {:#x} => continuing", debugEvent.dwProcessId, code);
-				}
+				// Allow the application's own handlers to see first-chance faults.
+				message = std::format(L"Access violation in PID: {}", debugEvent.dwProcessId);
 			}
 			else {
-				//continueEvent = DBG_EXCEPTION_NOT_HANDLED;
 				message = std::format(L"Exception caught in PID: {}, Code: {:#x} => continuing", debugEvent.dwProcessId, debugEvent.u.Exception.ExceptionRecord.ExceptionCode);
 			}
 		}
@@ -279,7 +266,8 @@ int launcher::run()
 				message = std::format(L"Failed to read Debug Message (ReadProcessMemory failed with error {})", GetLastError());
 			}
 		}
-		else if (event == EXIT_PROCESS_DEBUG_EVENT) {
+		else if (event == EXIT_PROCESS_DEBUG_EVENT && debugEvent.dwProcessId == pi.dwProcessId) {
+			ContinueDebugEvent(debugEvent.dwProcessId, debugEvent.dwThreadId, DBG_CONTINUE);
 			break;
 		}
 
@@ -327,7 +315,7 @@ int launcher::run()
 		std::println("finished with error {}", dwResult);
 	}
 
-	return 0;
+	return static_cast<int>(dwResult);
 #else
 #error "run_bf2_server is only implemented for Windows"
 #endif

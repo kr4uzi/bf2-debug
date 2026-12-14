@@ -12,7 +12,7 @@ namespace bf2py {
 		std::FILE* _out = nullptr;
 		int _out_alias_fd = -1;
 		mutable std::function<void(std::u8string line)> _callback;
-		mutable std::function<void(std::u8string line)> _err_callback;
+		mutable std::function<void(std::u8string line)> _err_callback = [](std::u8string) {};
 		std::jthread _reader;
 		int _read_fd = -1;
 		int _write_fd = -1;

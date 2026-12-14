@@ -4,19 +4,24 @@
 #include <print>
 using namespace bf2py;
 
-namespace {
-	PyObject* pyStringIOClass = nullptr;
+std::string py_utils::string(PyObject* value, bool repr)
+{
+	PyErrorScope errors;
+	PyNewRef text = repr ? PyObject_Repr(value) : PyObject_Str(value);
+	if (text && PyString_Check(text.get()))
+		return std::string(PyString_AsString(text), PyString_Size(text));
+	return "<unprintable>";
 }
 
 struct py_print_wrapper {
 	const char* _target;
 	PyNewRef _newIO;
-	PyObject* _oldIO = nullptr;
+	PyNewRef _oldIO;
 
 	py_print_wrapper(const char* target, PyObject* stringIO)
 		: _target(target),
 		_newIO(PyObject_CallObject(stringIO, nullptr)),
-		_oldIO(PySys_GetObject(const_cast<char*>(target)))
+		_oldIO(PyNewRef::borrow(PySys_GetObject(const_cast<char*>(target))))
 	{
 		if (!_newIO) {
 			throw std::runtime_error{ std::format("failed to initialize StringIO for {}", target) };
@@ -35,9 +40,9 @@ struct py_print_wrapper {
 	}
 
 	std::u8string str() {
-		auto value = PyObject_CallMethod(_newIO, (char*)"getvalue", nullptr);
-		if (value) {
-			return reinterpret_cast<char8_t*>(PyString_AsString(value));
+		PyNewRef value = PyObject_CallMethod(_newIO, (char*)"getvalue", nullptr);
+		if (value && PyString_Check(value.get())) {
+			return {reinterpret_cast<char8_t*>(PyString_AsString(value)), static_cast<std::size_t>(PyString_Size(value))};
 		}
 
 		std::println(stderr, "StringIO::getvalue failed for {}", _target);
@@ -47,9 +52,13 @@ struct py_print_wrapper {
 
 std::expected<py_call_result, std::u8string> py_utils::call(std::function<PyObject*()> callback)
 {
-	if (!pyStringIOClass) {
-		return std::unexpected(u8"py_utils not initalized");
-	}
+	// BF2 sets sys.path after Py_Initialize. Resolve this optional dependency
+	// on demand so a missing StringIO never disables breakpoints.
+	PyErrorScope errors;
+	PyNewRef module = PyImport_ImportModule((char*)"StringIO");
+	PyNewRef pyStringIOClass = module ? PyObject_GetAttrString(module, (char*)"StringIO") : nullptr;
+	if (!pyStringIOClass)
+		return std::unexpected(u8"StringIO is unavailable");
 
 	try {
 		auto pyStdout = py_print_wrapper("stdout", pyStringIOClass);
@@ -69,7 +78,11 @@ std::string py_utils::dis(PyCodeObject* co, int lasti)
 {
 	auto result = py_utils::call([&] -> PyObject* {
 		PyNewRef disModule = PyImport_ImportModule((char*)"dis");
+		if (!disModule)
+			return nullptr;
 		PyNewRef disFunc = PyObject_GetAttrString(disModule, (char*)"disassemble");
+		if (!disFunc)
+			return nullptr;
 		auto disRes = PyObject_CallFunction(disFunc, (char*)"Oi", co, lasti);
 		if (!disRes) {
 			PyErr_Print();
@@ -82,7 +95,6 @@ std::string py_utils::dis(PyCodeObject* co, int lasti)
 		return reinterpret_cast<const char*>(result.error().c_str());
 	}
 
-	PyNewRef pyResult = result->result;
 	if (!result->err.empty()) {
 		return reinterpret_cast<const char*>(result->err.c_str());
 	}
@@ -92,28 +104,4 @@ std::string py_utils::dis(PyCodeObject* co, int lasti)
 	}
 
 	return "Failed to dissassemble bytecode - sys.path might not yet be initialized";
-}
-
-bool py_utils::init()
-{
-	PyNewRef strIOModule = PyImport_ImportModule((char*)"StringIO");
-	if (!strIOModule) {
-		std::println(stderr, "failed to import StringIO");
-		return false;
-	}
-
-	auto strIODict = PyModule_GetDict(strIOModule);
-	if (!strIODict) {
-		std::println(stderr, "failed to get StringIO dict");
-		return false;
-	}
-
-	auto strIOClass = PyDict_GetItemString(strIODict, "StringIO");
-	if (!strIOClass) {
-		std::println(stderr, "failed to get StringIO class");
-		return false;
-	}
-
-	::pyStringIOClass = strIOClass;
-	return true;
 }

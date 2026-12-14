@@ -1,216 +1,143 @@
 #include "debugger.h"
-#include <print>
+#include "debugger_session.h"
+#include <filesystem>
+#include <format>
 using namespace bf2py;
 
-debugger::debugger()
+std::shared_ptr<debugger_session> debugger::session()
 {
-
+    std::lock_guard lock(_mutex);
+    return _session;
 }
 
-debugger::~debugger()
+void debugger::attach(std::shared_ptr<debugger_session> session)
 {
-    stop();
+    {
+        std::lock_guard lock(_mutex);
+        _session = std::move(session);
+    }
+    _connected.notify_all();
+}
+
+void debugger::detach()
+{
+    std::shared_ptr<debugger_session> old;
+    {
+        std::lock_guard lock(_mutex);
+        old = std::move(_session);
+        _wait_for_connection = false;
+    }
+    if (old)
+        old->close();
+    _connected.notify_all();
 }
 
 int debugger::trace_dispatch(PyFrameObject* frame, int event, PyObject* arg)
 {
-    if (trace_ignore()) {
-        // when evaluating (e.g. a breakpoint condition) or quitting, there is no need for any additional overhead
-        return bdb::trace_dispatch(frame, event, arg);
-    }
+    if (_tracing.test_and_set())
+        return 0;
+    struct release {
+        std::atomic_flag& flag;
+        ~release() { flag.clear(); }
+    } guard{_tracing};
 
-    return asio::post(_ctx, asio::use_future([&] {
-        return bdb::trace_dispatch(frame, event, arg);
-    })).get();
-}
-
-void debugger::setHostModule(const decltype(_hostModule)& hostModule)
-{
-    _hostModule = hostModule;
-
-    if (_session) {
-        auto it = _hostModule.find("sgl_getModDirectory");
-        if (it != _hostModule.end()) {
-            auto modDir = it->second(nullptr, nullptr);
-            _session->send_modpath(std::format("{};{}", std::filesystem::current_path().string(), PyString_AS_STRING(modDir)));
+    // The C trace callback owns the interpreter state. Never hand a frame
+    // to the socket thread or wait for that thread to acquire the GIL.
+    PyErrorScope errors;
+    try {
+        bool entry = false;
+        {
+            std::unique_lock lock(_mutex);
+            if (event == PyTrace_CALL && !frame->f_back && _wait_for_connection) {
+                _connected.wait(lock, [&] { return _session || !_wait_for_connection; });
+                entry = _wait_for_connection;
+                _wait_for_connection = false;
+            }
+            if (_active != _session) {
+                reset();
+                _breaks.clear();
+                set_exception_mode(exception_mode::NEVER);
+                _active = _session;
+            }
         }
+        if (!_active)
+            return 0;
+
+        _active->poll(frame->f_tstate->thread_id);
+        if (entry)
+            user_entry(frame);
+        else
+            return bdb::trace_dispatch(frame, event, arg);
+    } catch (const std::exception& e) {
+        // A debugger error must not unwind through the interpreter.
+        reset();
+        log(std::format("Debugger error: {}\n", e.what()));
     }
+    return 0;
 }
 
-void debugger::start()
+void debugger::setHostModule(const std::map<std::string, PyCFunction>& hostModule)
 {
-    asio::co_spawn(_ctx, run(), asio::detached);
-    start_io_runner();
-}
-
-void debugger::stop()
-{
-    if (_session) {
-        _session->stop();
+    auto client = session();
+    auto it = hostModule.find("sgl_getModDirectory");
+    if (client && it != hostModule.end()) {
+        PyErrorScope errors;
+        PyNewRef modDir = it->second(nullptr, nullptr);
+        if (modDir && PyString_Check(modDir.get()))
+            client->send_modpath(std::format("{};{}", std::filesystem::current_path().string(), PyString_AsString(modDir)));
     }
-
-    _ctx.stop();
-}
-
-asio::awaitable<void> debugger::run()
-{
-    asio::ip::tcp::acceptor acceptor{ _ctx, asio::ip::tcp::endpoint{ asio::ip::make_address_v4("127.0.0.1"), _port}};
-    while (acceptor.is_open()) {
-        auto [error, socket] = co_await acceptor.async_accept(asio::as_tuple(asio::use_awaitable));
-        if (error)
-            break;
-
-        // only one session at a time
-        _session.emplace(*this, std::move(socket));
-        co_await _session->run();
-    }
-}
-
-void debugger::start_io_runner()
-{
-    _io_runner = std::jthread([&](std::stop_token token) {
-        while (!token.stop_requested() && !_ctx.stopped()) {
-            _ctx.run_one();
-        }
-    });
 }
 
 void debugger::user_entry(PyFrameObject* frame)
 {
-    if (_wait_for_connection) {
-        std::println("[debugger] waiting for session to connect on port {} ...", _port);
-
-        while (!_session || !_session->initialized()) {
-			_ctx.run_one();
-        }
-
-        _wait_for_connection = false;
-        _session->send_entry(frame->f_tstate->thread_id);
-        interaction(frame, nullptr);
-    }
+    _active->interact(frame, "entry");
 }
 
 void debugger::user_call(PyFrameObject* frame)
 {
-    if (!_session) {
-        return;
-    }
-    
-    if (stop_here(frame)) {
-		_session->send_step(frame->f_tstate->thread_id);
-        interaction(frame, nullptr);
-    }
+    if (stop_here(frame))
+        _active->interact(frame, "step");
 }
 
 void debugger::user_line(PyFrameObject* frame)
 {
-    if (!_session) {
-        return;
-    }
-
-    _session->send_step(frame->f_tstate->thread_id);
-    interaction(frame, nullptr);
+    _active->interact(frame, _currentbp ? "breakpoint" : "step");
 }
 
-void debugger::user_return(PyFrameObject* frame, PyObject* returnValue)
+void debugger::user_return(PyFrameObject* frame, PyObject* value)
 {
-    if (!_session) {
-        return;
-    }
-
-    if (frame->f_locals && returnValue) {
-        PyDict_SetItemString(frame->f_locals, "__return__", returnValue);
-    }
-
-    _session->send_step(frame->f_tstate->thread_id);
-    interaction(frame, nullptr);
+    PyFrame_FastToLocals(frame);
+    if (frame->f_locals && value)
+        PyDict_SetItemString(frame->f_locals, "__return__", value);
+    _active->interact(frame, "step");
 }
 
 void debugger::user_exception(PyFrameObject* frame, PyObject* excInfo)
 {
-    if (!_session) {
-        return;
-    }
-
     auto type = PyTuple_GET_ITEM(excInfo, 0);
     auto value = PyTuple_GET_ITEM(excInfo, 1);
-    auto traceback = PyTuple_GET_ITEM(excInfo, 2);
-    PyNewRef valueRepr = PyObject_Repr(value);
-    PyNewRef typeStr = PyObject_Str(type);
-
-    if (!frame->f_locals) {
-        PyFrame_FastToLocals(frame);
-    }
-
+    PyFrame_FastToLocals(frame);
     if (frame->f_locals) {
-        auto tuple = PyTuple_New(2);
-        if (tuple) {
-            PyTuple_SET_ITEM(tuple, 0, type);
-            PyTuple_SET_ITEM(tuple, 1, value);
-            PyDict_SetItemString(frame->f_locals, "__exception__", tuple);
-            Py_DECREF(tuple);
-        }
+        // Both tuple items are borrowed from the trace argument.
+        PyNewRef pair = Py_BuildValue((char*)"(OO)", type, value);
+        if (pair)
+            PyDict_SetItemString(frame->f_locals, "__exception__", pair);
     }
-
-    if (valueRepr && typeStr) {
-        _session->send_exception(frame->f_tstate->thread_id, std::format("{}: {}", PyString_AsString(typeStr), PyString_AsString(valueRepr)));
-    }
-
-    interaction(frame, traceback);
+    _active->interact(frame, "exception", py_utils::string(type) + ": " + py_utils::string(value, true));
 }
 
-void debugger::on_breakpoint_error(Breakpoint& bp, const std::string& message)
+void debugger::on_breakpoint_error(Breakpoint&, const std::string& message)
 {
     log(std::format("breakpoint eval error: {}\n", message));
 }
 
-void debugger::interaction(PyFrameObject* frame, PyObject* traceback)
-{
-    setup(frame, traceback);
-    _state = Status::Stopped;
-    
-    while (_state == Status::Stopped) {
-        _ctx.run_one();
-    }
-
-    forget();
-}
-
-void debugger::setup(PyFrameObject* frame, PyObject* traceback)
-{
-    forget();
-    std::tie(_stack, _curindex) = get_stack(frame, traceback);
-    _curframe = _stack[_curindex].first;
-    _curthread = frame->f_tstate->thread_id;
-}
-
-void debugger::forget()
-{
-	if (_session) {
-		_session->forget(_curthread);
-	}
-
-    _stack.clear();
-    _curindex = 0;
-    _curframe = nullptr;
-    _curthread = -1;
-}
-
-void debugger::do_clear(Breakpoint& bp)
-{
-
-}
-
 void debugger::log(const std::string& msg)
 {
-    if (_session) {
-        _session->send_output(msg);
-    }
+    if (auto client = session())
+        client->send_output(msg);
 }
 
 void debugger::log(const std::u8string& msg)
 {
-    if (_session) {
-        _session->send_output(msg);
-    }
+    log(std::string(msg.begin(), msg.end()));
 }

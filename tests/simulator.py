@@ -1,0 +1,197 @@
+"""End-to-end test with stock x86 CPython, the built DLL and a tiny mock BF2 mod."""
+from pathlib import Path
+import json
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+
+BF2 = """\
+def playerConvFunc(player):
+    return player
+
+def init_module():
+    pass
+"""
+
+ADMIN = """\
+def init():
+    pass
+
+def inner():
+    x = 1
+    left = {'same': {'key': 11}}
+    right = {'same': {'key': 22}}
+    large = 'x' * 200000
+    x = 2  # first
+    x = 3  # second
+    try:
+        raise ValueError('caught')
+    except ValueError:
+        pass
+    return x  # last
+
+def update():
+    x = 42
+    assert inner() == 3
+
+def shutdown():
+    open('shutdown.txt', 'w').close()
+"""
+
+
+def line(marker):
+    return next(i for i, s in enumerate(ADMIN.splitlines(), 1) if s.endswith('# ' + marker))
+
+
+class Client:
+    def __init__(self, sock):
+        self.sock = sock
+        self.stream = sock.makefile('rb')
+        self.sent = self.received = 0
+        self.stops = []
+
+    def read(self):
+        header = self.stream.readline()
+        assert header.startswith(b'Content-Length: '), header
+        assert self.stream.readline() == b'\r\n'
+        packet = json.loads(self.stream.read(int(header.split(b':')[1])))
+        self.received += 1
+        assert packet['seq'] == self.received
+        if packet.get('event') == 'stopped':
+            self.stops.append(packet['body'])
+        return packet
+
+    def request(self, command, **args):
+        self.sent += 1
+        data = json.dumps(dict(type='request', command=command, seq=self.sent, arguments=args)).encode()
+        self.sock.sendall(b'Content-Length: %d\r\n\r\n' % len(data) + data)
+        while True:
+            packet = self.read()
+            if packet['type'] == 'response':
+                assert packet['request_seq'] == self.sent and packet['success'], packet
+                return packet['body']
+
+    def stop(self, reason):
+        while not self.stops:
+            self.read()
+        stop = self.stops.pop(0)
+        assert stop['reason'] == reason, stop
+        return stop['threadId']
+
+    def variables(self, ref):
+        variables = self.request('variables', variablesReference=ref)['variables']
+        return {var['name']: var for var in variables}
+
+    def locals(self, frame):
+        scopes = self.request('scopes', frameId=frame['id'])['scopes']
+        return self.variables(scopes[0]['variablesReference'])
+
+
+def connect(process):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        assert process.poll() is None, ('simulator exited before attach', process.returncode)
+        try:
+            return socket.create_connection(('127.0.0.1', 5678), timeout=10)
+        except ConnectionRefusedError:
+            time.sleep(0.1)
+    raise TimeoutError('debugger did not start')
+
+
+def test_debugger(root, exe, dll, abrupt):
+    marker = root / 'shutdown.txt'
+    marker.unlink(missing_ok=True)
+    process = subprocess.Popen([exe, '-once', '-inject=' + str(dll)], cwd=root)
+    try:
+        with connect(process) as sock:
+            client = Client(sock)
+            with client.stream:
+                assert client.request('initialize')['supportsConditionalBreakpoints']
+                client.request('attach')
+                client.request('setExceptionBreakpoints', filters=['unhandled'])
+                client.request('configurationDone')
+                tid = client.stop('entry')
+                source = {'path': str(root / 'admin' / 'default.py')}
+
+                def set_breakpoints(*items):
+                    result = client.request('setBreakpoints', source=source, breakpoints=list(items))
+                    assert all(bp['verified'] for bp in result['breakpoints'])
+
+                def resume(reason, expected):
+                    client.request('continue', threadId=tid)
+                    assert client.stop(reason) == tid
+                    frames = client.request('stackTrace', threadId=tid)['stackFrames']
+                    assert frames[0]['line'] == line(expected), frames[0]
+                    return frames
+
+                set_breakpoints(dict(line=line('first'), condition='x == 1'))
+                frames = resume('breakpoint', 'first')
+                assert frames[0]['id'] != frames[1]['id']
+                values = client.locals(frames[0])
+                assert values['x']['value'] == '1'
+                assert len(values['large']['value']) == 200000
+                left, right = [client.variables(values[n]['variablesReference'])['same']
+                               for n in ('left', 'right')]
+                assert left['variablesReference'] != right['variablesReference']
+                assert client.variables(left['variablesReference'])['key']['value'] == '11'
+                assert client.variables(right['variablesReference'])['key']['value'] == '22'
+                assert client.request('evaluate', expression='x', frameId=frames[1]['id'])['result'].strip() == '42'
+
+                set_breakpoints(dict(line=line('second'), condition='x == 2'), dict(line=line('last')))
+                frames = resume('breakpoint', 'second')
+                assert client.locals(frames[0])['x']['value'] == '2'
+                # The caught exception must not stop us before the last line.
+                frames = resume('breakpoint', 'last')
+                assert client.locals(frames[0])['x']['value'] == '3'
+                if not abrupt:
+                    client.request('disconnect')
+        assert process.wait(timeout=10) == 0
+        assert marker.exists(), 'shutdown did not run'
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def main(artifacts, runtime, stdlib):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        exe = Path(shutil.copy(artifacts / 'debug-test.exe', root))
+        dll = Path(shutil.copy(next(artifacts.glob('bf2py*-debug.dll')), root))
+        shutil.copy(runtime, root / 'dice_py.dll')
+        with zipfile.ZipFile(root / 'pylib-2.3.4.zip', 'w') as archive:
+            for source in stdlib.rglob('*.py'):
+                archive.write(source, source.relative_to(stdlib).as_posix())
+        (root / 'python/bf2').mkdir(parents=True)
+        (root / 'python/bf2/__init__.py').write_text(BF2)
+        (root / 'admin').mkdir()
+        admin = root / 'admin/default.py'
+
+        def write_admin(source):
+            # Python 2 only checks whole seconds when validating a .pyc.
+            # Several fixtures can be written within the same second.
+            admin.with_suffix('.pyc').unlink(missing_ok=True)
+            admin.write_text(source)
+
+        def once():
+            return subprocess.run([exe, '-once'], cwd=root, timeout=10).returncode
+
+        write_admin(ADMIN)
+        assert once() == 0, 'clean run failed'
+        assert (root / 'shutdown.txt').exists()
+        for stage in ('init', 'update', 'shutdown'):
+            write_admin(ADMIN + '\ndef %s():\n    raise RuntimeError("expected")\n' % stage)
+            assert once() == 1, stage
+        write_admin(ADMIN)
+        for abrupt in (False, True):
+            test_debugger(root, exe, dll, abrupt)
+        print('Simulator exit codes and both disconnect paths passed.')
+
+
+if __name__ == '__main__':
+    main(*map(Path, sys.argv[1:]))

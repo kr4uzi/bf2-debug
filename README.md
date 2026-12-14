@@ -1,5 +1,5 @@
 This project enables proper debugging of the embedded python used in Battlefield 2.
-I was not able to get any of the available python debuggers to work (e.g. pydebug, pydevd) - I think they rely a little too much on networking support which is limited in bf2's python.
+The original server embeds CPython 2.3.4. This debugger speaks the Debug Adapter Protocol (DAP) directly from C++ so it can stop during startup without installing Python debugging packages.
 
 For this reason, I've created a custom dll which is injected into bf2 at startup which overwrites the standard Python initialize methods
 present in dice_py.dll. Then the low level debugging capabilities of Python are used to start a debugger compatible with the Debugger Adapter Protocol used by Visual Studio Code.
@@ -30,23 +30,35 @@ In addition to searching for the BF2 path, the launcher will query the python ve
 bf2py{PY_VERSION}-debug.dll\
 A explicit -inject of a dll that has this name-schema will disable this behavior.
 
+# Windows builds
+
+The [Windows binaries workflow](https://github.com/kr4uzi/bf2-debug/actions/workflows/windows.yml) runs on pull requests, pushes to main, version tags and manual dispatch. Each Win32 artifact includes launcher.exe, debug-test.exe and the debugger DLL named for the selected Python version. Use the archive that matches your installed dice_py.dll.
+
+The build uses the matching upstream CPython headers and a small [import definition](ci/python-imports.def) for the Python symbols the projects use. The artifacts do not contain BF2 files or a replacement Python runtime. For local development, configure.ps1 continues to generate the import library from your installed DLL.
+
 # development
-Use ./configure to initialize this project. It searches for the Battlefield 2 directory using the registry and the default installation paths and then extracts the python version of the dice-py.dll.\
-The heads for the detected python version will be automatically downloaded (vanilla bf2 uses python v. 2.3.4).\
+Use ./configure.ps1 to initialize this project. It searches for the Battlefield 2 directory using the registry and the default installation paths and then extracts the python version of the dice-py.dll.\
+The headers for the detected python version will be automatically downloaded (vanilla bf2 uses python v. 2.3.4).\
 Note: You can to this process manually by editing the bf2.props file and installing the headers manually to python-x.x.x/
 
 # testing
-Use the debug-test executable to launch a bf2 (startup) simulation.
-Here you can debug the bf2py-debug.dll which is not possible after it is injected into the bf2 process.
+Run debug-test.exe from the server directory with the matching dice_py.dll available. Pass -once to initialize the host and admin module, run one update and shut down. A successful run returns 0. Initialization, update or shutdown failure returns 1. Omit -once to keep the normal update loop.
+
+The Python 2.7.18 CI job runs [tests/simulator.py](tests/simulator.py) against a temporary test mod and a stock Win32 CPython DLL. It checks the simulator exit codes and drives the built debugger over loopback, including an abrupt disconnect while stopped. The 2.3.4 job checks compilation and linking only. A smoke test with the real server is still needed for both builds.
+
+To repeat the automated test on Windows, use Python 3 with the built artifact folder, a stock 32-bit Python 2.7.18 DLL and its standard library.
+
+~~~powershell
+python tests/simulator.py artifacts C:\Python27\python27.dll C:\Python27\Lib
+~~~
 
 # TODOs
-- Exception debugging: the bf2py-debugger is based on python's bdb which didn't support "Break on every exception" or "Break on unhandled exception".\
-So currently exception breakpoints aren't yet fully supported
+- Unhandled exception stops are best effort. Python 2.3 reports a raise before matching the exception against individual except clauses.
 - Hot reloading: reload(<module>) exists, and you could use this within the debugger
 
 # FAQ
 **Q**: How to add +mapList and other options to the startup?\
-**A**: Add them to debug-test.exe or launch.exe. All command line arguments will be forwarded to the bf2 executable
+**A**: Pass them to launcher.exe. The simulator only accepts its own test options.
 
 **Q**: Is the debugger compatible with my custom compiled dice-py.dll to run python 2.x.x?\
 **A**: I've tested a custom built (see my other repository) with the latest python2 (2.7.18) and a dll for this version is contained in the release binaries.

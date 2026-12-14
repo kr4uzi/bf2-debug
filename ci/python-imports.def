@@ -1,0 +1,63 @@
+LIBRARY dice_py.dll
+EXPORTS
+    PyBool_Type DATA
+    PyCallable_Check
+    PyDict_Copy
+    PyDict_GetItemString
+    PyDict_Next
+    PyDict_SetItemString
+    PyDict_Type DATA
+    PyErr_Fetch
+    PyErr_NewException
+    PyErr_Occurred
+    PyErr_Print
+    PyErr_Restore
+    PyErr_SetString
+    PyEval_EvalCode
+    PyEval_InitThreads
+    PyEval_RestoreThread
+    PyEval_SaveThread
+    PyEval_SetTrace
+    PyFloat_Type DATA
+    PyFrame_FastToLocals
+    PyImport_ImportModule
+    PyInt_Type DATA
+    PyInterpreterState_Head
+    PyInterpreterState_Next
+    PyInterpreterState_ThreadHead
+    PyList_New
+    PyList_Type DATA
+    PyModule_GetDict
+    PyObject_CallFunction
+    PyObject_CallMethod
+    PyObject_CallObject
+    PyObject_GetAttrString
+    PyObject_Init
+    PyObject_IsTrue
+    PyObject_Malloc
+    PyObject_Repr
+    PyObject_Str
+    PyRun_SimpleString
+    PyRun_SimpleStringFlags
+    PyRun_String
+    PyRun_StringFlags
+    PyString_AsString
+    PyString_FromString
+    PyString_Size
+    PyString_Type DATA
+    PySys_GetObject
+    PySys_SetObject
+    PyThreadState_Next
+    PyThreadState_Swap
+    PyTuple_GetItem
+    PyType_IsSubtype
+    PyType_Ready
+    Py_BuildValue
+    Py_CompileString
+    Py_CompileStringFlags
+    Py_Finalize
+    Py_InitModule4
+    Py_Initialize
+    Py_IsInitialized
+    Py_NoSiteFlag DATA
+    _Py_NoneStruct DATA

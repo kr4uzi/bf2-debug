@@ -1,294 +1,238 @@
 #include "debugger_session.h"
 #include "debugger.h"
-#include <string>
-#include <iostream>
-#include <print>
-#include <ranges>
-#include <algorithm>
-#include <chrono>
-#include <thread>
-#include <chrono>
-#include "output_redirect.h"
+#include <format>
 #include <libzippp/libzippp.h>
 using namespace bf2py;
 using namespace nlohmann;
-namespace {
-	std::hash<PyObject*> pyObjectHash{};
-	std::hash<PyFrameObject*> pyFrameObjectHash{};
-	std::hash<std::string> filenameHash{};
+
+debugger_session::debugger_session(debugger& debugger, std::function<void(json)> send)
+	: _debugger(debugger), _send(std::move(send))
+{
 }
 
-debugger_session::debugger_session(debugger& debugger, asio::ip::tcp::socket socket)
-	: _debugger(debugger), _socket(std::move(socket))
+void debugger_session::respond(const json& request, const json& body, bool success)
 {
-
+	_send({
+		{ "type", "response" },
+		{ "request_seq", request.at("seq") },
+		{ "success", success },
+		{ "command", request.at("command") },
+		{ "body", body }
+	});
 }
 
-std::uint32_t get_packet_length(asio::streambuf& buffer)
+void debugger_session::error(const json& request, const std::string& message)
 {
-	auto stream = std::istream{ &buffer };
-	std::string header;
-	std::uint32_t length = 0;
-	while (std::getline(stream, header)) {
-		if (header.empty() || header == "\r") {
-			break;
-		}
-		if (header.starts_with("Content-Length:")) {
-			auto pos = header.find(':');
-			if (pos != std::string::npos) {
-				auto end = std::string::size_type{};
-				length = std::stoul(header.substr(pos + 1), &end);
-				if (end == header.length() - std::string_view{ "Content-Length:" }.length()) {
-					return 0;
-				}
-			}
-		}
-	}
-
-	return length;
-}
-
-asio::awaitable<void> debugger_session::run()
-{
-	std::println("[session] running on port {}", _socket.remote_endpoint().port());
-	try {
-		auto buffer = asio::streambuf{};
-		while (_socket.is_open()) {
-			const auto& [error, recvLength] = co_await asio::async_read_until(_socket, buffer, "\r\n\r\n", asio::as_tuple(asio::use_awaitable));
-			if (error) {
-				break;
-			}
-
-			auto pkgLength = get_packet_length(buffer);
-			if (pkgLength == 0) {
-				std::println(stderr, "Received empty packet, closing session.");
-				break;
-			}
-
-			if (buffer.size() < pkgLength) {
-				co_await asio::async_read(_socket, buffer, asio::transfer_exactly(pkgLength - buffer.size()), asio::use_awaitable);
-			}
-
-			const char* data = asio::buffer_cast<const char*>(buffer.data());
-			json packet = json::parse(data, data + pkgLength);
-			buffer.consume(pkgLength);
-
-			const auto& type = packet["type"];
-			if (type == "request") {
-				using namespace nlohmann::literals;
-				const auto& command = packet["command"];
-				if (command == "initialize") {
-					co_await handle_initialize(packet);
-				}
-				else if (command == "attach") {
-					co_await handle_attach(packet);
-				}
-				else if (command == "configurationDone") {
-					co_await handle_configurationDone(packet);
-				}
-				else if (command == "threads") {
-					co_await handle_threads(packet);
-				}
-				else if (command == "stackTrace") {
-					co_await handle_stackTrace(packet);
-				}
-				else if (command == "scopes") {
-					co_await handle_scopes(packet);
-				}
-				else if (command == "variables") {
-					co_await handle_variables(packet);
-				}
-				else if (command == "source") {
-					co_await handle_source(packet);
-				}
-				else if (command == "setExceptionBreakpoints") {
-					co_await handle_setExceptionBreakpoints(packet);
-				}
-				else if (command == "setBreakpoints") {
-					co_await handle_setBreakpoints(packet);
-				}
-				else if (command == "pause") {
-					co_await handle_pause(packet);
-				}
-				else if (command == "continue") {
-					co_await handle_continue(packet);
-				}
-				else if (command == "next") {
-					co_await handle_next(packet);
-				}
-				else if (command == "stepIn") {
-					co_await handle_stepIn(packet);
-				}
-				else if (command == "stepOut") {
-					co_await handle_stepOut(packet);
-				}
-				else if (command == "disconnect") {
-					co_await handle_disconnect(packet);
-				}
-				else if (command == "evaluate") {
-					co_await handle_evaluate(packet);
-				}
-				else {
-					std::println(stderr, "[session][error] Unknown request: {}", packet.dump(4));
-				}
-			}
-		}
-	}
-	catch (std::exception& e) {
-		std::println(stderr, "[session][error] {}", e.what());
-	}
-}
-
-void debugger_session::stop()
-{
-	_socket.close();
+	_send({
+		{ "type", "response" }, { "request_seq", request.at("seq") },
+		{ "success", false }, { "command", request.at("command") }, { "message", message }
+	});
 }
 
 void debugger_session::send_modpath(const std::string& modPath)
 {
-	send_sync({
-		{ "type", "event" },
-		{ "event", "bf2py" },
-		{ "body", {
-			{ "type", "modpath" },
-			{ "data",  modPath }
-		}}
-	});
-}
-
-void debugger_session::send_entry(std::uint32_t threadId)
-{
-	send_sync({
-		{ "type", "event" },
-		{ "event", "stopped" },
-		{ "body", {
-			{ "reason", "entry" },
-			{ "threadId",  threadId }
-		}}
-	});
-}
-
-void debugger_session::send_step(std::uint32_t threadId)
-{
-	send_sync({
-		{ "type", "event" },
-		{ "event", "stopped" },
-		{ "body", {
-			{ "reason", "step" },
-			{ "threadId",  threadId }
-		}}
-	});
-}
-
-void debugger_session::send_exception(std::uint32_t threadId, const std::string& text)
-{
-	send_sync({
-		{ "type", "event" },
-		{ "event", "stopped" },
-		{ "body", {
-			{ "reason", "exception" },
-			{ "threadId",  threadId },
-			{ "text",  text }
-		}}
-	});
+	_send({ {"type", "event"}, {"event", "bf2py"},
+		{"body", {{"type", "modpath"}, {"data", modPath}}} });
 }
 
 void debugger_session::send_output(const std::string& output)
 {
-	send_sync({
-		{ "type", "event" },
-		{ "event", "output" },
-		{ "body", {
-			{ "category", "console" },
-			{ "output", output }
-		}}
-	});
+	_send({ {"type", "event"}, {"event", "output"},
+		{"body", {{"category", "console"}, {"output", output}}} });
 }
 
-void debugger_session::send_output(const std::u8string& output)
+// Called by the I/O thread. Only the trace callback consumes queued requests.
+bool debugger_session::receive(json packet)
 {
-	send_sync({
-		{ "type", "event" },
-		{ "event", "output" },
-		{ "body", {
-			{ "category", "console" },
-			{ "output", std::string{ output.begin(), output.end() } }
-		}}
-	});
-}
-
-void debugger_session::send_sync(const json& data)
-{
-	auto dataBytes = data.dump();
-	_socket.send(asio::buffer(std::format("Content-Length: {}\r\n\r\n{}", dataBytes.size(), dataBytes)));
-}
-
-asio::awaitable<void> debugger_session::async_send(const json& data)
-{
-	auto dataBytes = data.dump();
-	co_await _socket.async_send(asio::buffer(std::format("Content-Length: {}\r\n\r\n{}", dataBytes.size(), dataBytes)), asio::use_awaitable);
-}
-
-asio::awaitable<void> debugger_session::async_send_response(const json& request, const json& body, bool success)
-{
-	const auto response = json{
-		{ "type", "response" },
-		{ "request_seq", request["seq"] },
-		{ "success", success },
-		{ "command", request["command"] },
-		{ "body", body }
-	};
-
-	co_await async_send(response);
-}
-
-asio::awaitable<void> debugger_session::async_send_event(const std::string& event, const json& body)
-{
-	auto data = json{
-		{ "type", "event" },
-		{ "event", event }
-	};
-
-	if (!body.empty()) {
-		data["body"] = body;
+	if (packet.at("type") != "request")
+		return true;
+	const auto command = packet.at("command").get<std::string>();
+	if (command == "initialize") {
+		respond(packet, {
+			{ "supportsConfigurationDoneRequest", true },
+			{ "supportsConditionalBreakpoints", true },
+			{ "exceptionBreakpointFilters", json::array({
+				{ {"filter", "always"}, {"label", "Raised exceptions"} },
+				{ {"filter", "unhandled"}, {"label", "Unhandled exceptions (best effort)"} }
+			}) }
+		});
+		_send({ {"type", "event"}, {"event", "initialized"} });
+	} else if (command == "attach") {
+		respond(packet);
+	} else if (command == "configurationDone") {
+		respond(packet);
+		_debugger.attach(shared_from_this());
+	} else if (command == "disconnect") {
+		respond(packet);
+		close();
+		return false;
+	} else {
+		std::unique_lock lock(_mutex);
+		if (_closed)
+			return false;
+		const bool settings = command == "setBreakpoints" || command == "setExceptionBreakpoints" || command == "pause";
+		if (settings) {
+			// VS Code waits for these responses before configurationDone,
+			// possibly before Python has executed even one line.
+			if (command == "setBreakpoints") {
+				const auto& args = packet.at("arguments");
+				auto path = args.at("source").value("path", "");
+				auto result = json::array();
+				for (const auto& bp : args.value("breakpoints", json::array()))
+					result.push_back({ {"verified", !path.empty() && bp.contains("line")} });
+				respond(packet, { {"breakpoints", result} });
+			} else {
+				respond(packet);
+			}
+		} else if (!_paused) {
+			if (command == "threads") {
+				auto threads = json::array();
+				auto id = _thread.load();
+				if (id)
+					threads.push_back({ {"id", id}, {"name", "bf2"} });
+				respond(packet, { {"threads", threads} });
+			} else {
+				error(packet, "Request requires a stopped thread");
+			}
+			return true;
+		} else if (command == "continue" || command == "next" || command == "stepIn" || command == "stepOut") {
+			// Don't let further scope requests queue behind a resume.
+			_paused = false;
+		}
+		_requests.push_back(std::move(packet));
+		lock.unlock();
+		_ready.notify_one();
 	}
-
-	co_await async_send(data);
+	return true;
 }
 
-void debugger_session::forget(std::uint32_t threadId)
+void debugger_session::close()
 {
-	_var_refs.clear();
-	_source_refs.clear();
-	_frame_refs.clear();
+	{
+		std::lock_guard lock(_mutex);
+		_closed = true;
+		_requests.clear();
+	}
+	_ready.notify_all();
 }
 
-asio::awaitable<void> debugger_session::handle_initialize(const json& packet)
+void debugger_session::configure(const json& packet)
 {
-	co_await async_send_response(packet, {
-		{ "supportsConfigurationDoneRequest", true },
-		{ "exceptionBreakpointFilters", json::array({
-			{ { "filter", "never" }, { "label", "Never" } },
-			{ { "filter", "always" }, { "label", "Always" } },
-			{ { "filter", "unhandled" }, { "label", "Unhandled" } }
-		}) }
-	});
-
-	co_await async_send_event("initialized", {});
+	const auto& command = packet.at("command");
+	if (command == "setBreakpoints") {
+		const auto& args = packet.at("arguments");
+		const auto path = args.at("source").value("path", "");
+		if (!path.empty()) {
+			_debugger.clear_breaks(path);
+			for (const auto& bp : args.value("breakpoints", json::array()))
+				if (bp.contains("line"))
+					_debugger.set_break(path, bp.at("line").get<int>(), false, bp.value("condition", ""));
+		}
+	} else if (command == "setExceptionBreakpoints") {
+		auto mode = bdb::exception_mode::NEVER;
+		for (const auto& filter : packet.at("arguments").at("filters")) {
+			if (filter == "always") {
+				mode = bdb::exception_mode::ALL_EXCEPTIONS;
+				break;
+			}
+			if (filter == "unhandled")
+				mode = bdb::exception_mode::UNHANDLED_EXCEPTION;
+		}
+		_debugger.set_exception_mode(mode);
+	} else if (command == "pause") {
+		_debugger.pause();
+	}
 }
 
-asio::awaitable<void> debugger_session::handle_attach(const json& packet)
+void debugger_session::poll(std::uint32_t thread)
 {
-	co_await async_send_response(packet, {});
+	_thread.store(thread);
+	std::unique_lock lock(_mutex);
+	while (!_requests.empty()) {
+		auto packet = std::move(_requests.front());
+		_requests.pop_front();
+		lock.unlock();
+		configure(packet);
+		lock.lock();
+	}
 }
 
-asio::awaitable<void> debugger_session::handle_configurationDone(const json& packet)
+void debugger_session::interact(PyFrameObject* frame, const std::string& reason, const std::string& text)
 {
-	_initialized = true;
-	co_await async_send_response(packet, {});
+	struct clear_handles {
+		debugger_session& owner;
+		~clear_handles() {
+			owner._source_refs.clear();
+			owner._var_refs.clear();
+			owner._frame_refs.clear();
+		}
+	} guard{*this};
+
+	std::unique_lock lock(_mutex);
+	if (_closed)
+		return;
+	_paused = true;
+	json body = { {"reason", reason}, {"threadId", frame->f_tstate->thread_id}, {"allThreadsStopped", true} };
+	if (!text.empty())
+		body["text"] = text;
+	_send({ {"type", "event"}, {"event", "stopped"}, {"body", std::move(body)} });
+	for (;;) {
+		_ready.wait(lock, [&] { return _closed || !_requests.empty(); });
+		if (_closed) {
+			_debugger.set_continue();
+			return;
+		}
+		auto packet = std::move(_requests.front());
+		_requests.pop_front();
+		lock.unlock();
+		try {
+			PyErrorScope errors;
+			if (process(packet, frame))
+				return;
+		} catch (const std::exception& e) {
+			error(packet, e.what());
+		}
+		lock.lock();
+	}
 }
 
-asio::awaitable<void> debugger_session::handle_threads(const json& packet)
+bool debugger_session::process(const json& packet, PyFrameObject* frame)
+{
+	const auto& command = packet.at("command");
+	if (command == "threads")
+		handle_threads(packet);
+	else if (command == "stackTrace")
+		handle_stackTrace(packet, frame);
+	else if (command == "scopes")
+		handle_scopes(packet);
+	else if (command == "variables")
+		handle_variables(packet);
+	else if (command == "source")
+		handle_source(packet);
+	else if (command == "evaluate")
+		handle_evaluate(packet, frame);
+	else if (command == "setBreakpoints" || command == "setExceptionBreakpoints" || command == "pause")
+		configure(packet);
+	else {
+		if (command == "continue")
+			_debugger.set_continue();
+		else if (command == "next")
+			_debugger.set_next(frame);
+		else if (command == "stepIn")
+			_debugger.set_step();
+		else if (command == "stepOut")
+			_debugger.set_return(frame);
+		else {
+			error(packet, "Unsupported request");
+			return false;
+		}
+		respond(packet);
+		return true;
+	}
+	return false;
+}
+
+void debugger_session::handle_threads(const json& packet)
 {
 	auto threads = json::array();
 	for (auto interpreter = PyInterpreterState_Head(); interpreter; interpreter = PyInterpreterState_Next(interpreter)) {
@@ -301,17 +245,17 @@ asio::awaitable<void> debugger_session::handle_threads(const json& packet)
 		}
 	}
 
-	co_await async_send_response(packet, {
+	respond(packet, {
 		{ "threads", threads }
 	});
 }
 
-asio::awaitable<void> debugger_session::handle_stackTrace(const json& packet)
+void debugger_session::handle_stackTrace(const json& packet, PyFrameObject* current)
 {
-	const auto threadId = packet["arguments"]["threadId"].get<std::uint32_t>();
+	const auto threadId = packet.at("arguments").at("threadId").get<std::uint32_t>();
 	PyFrameObject* frame = nullptr;
-	if (threadId == _debugger.current_thread()) {
-		frame = _debugger.current_frame();
+	if (threadId == static_cast<std::uint32_t>(current->f_tstate->thread_id)) {
+		frame = current;
 	}
 	else {
 		for (auto interpreter = PyInterpreterState_Head(); interpreter; interpreter = PyInterpreterState_Next(interpreter)) {
@@ -325,14 +269,15 @@ asio::awaitable<void> debugger_session::handle_stackTrace(const json& packet)
 	}
 
 	if (frame == nullptr) {
-		co_await async_send_response(packet, {
+		respond(packet, {
 			{ "error", std::format("Invalid threadId '{}'", threadId) }
 		}, false);
-		co_return;
+		return;
 	}
 
 	auto stackFrames = json::array();
-	for (std::uint32_t frameId = 1; frame; frame = frame->f_back, frameId++) {
+	for (; frame; frame = frame->f_back) {
+		const auto frameId = _nextId++;
 		assert(frame->f_code && "f_code is never NULL");
 
 		auto filename = _debugger.canonic(PyString_AsString(frame->f_code->co_filename));
@@ -340,12 +285,12 @@ asio::awaitable<void> debugger_session::handle_stackTrace(const json& packet)
 		source["name"] = filename;
 
 		if (filename.starts_with("<") && filename.ends_with(">")) {
-			auto sourceRef = _last_source_id++;
+			auto sourceRef = _nextId++;
 			source["sourceReference"] = sourceRef;
 			_source_refs.emplace(sourceRef, frame);
 		}
 		else if (filename.contains(".zip")) {
-			auto sourceRef = _last_source_id++;
+			auto sourceRef = _nextId++;
 			source["sourceReference"] = sourceRef;
 			_source_refs.emplace(sourceRef, filename);
 		}
@@ -353,7 +298,7 @@ asio::awaitable<void> debugger_session::handle_stackTrace(const json& packet)
 			source["path"] = filename;
 		}
 
-		_frame_refs[frameId] = frame;
+		_frame_refs.emplace(frameId, PyNewRef::borrow(reinterpret_cast<PyObject*>(frame)));
 		stackFrames.push_back({
 			{ "id", frameId },
 			{ "name", PyString_AsString(frame->f_code->co_name) },
@@ -363,73 +308,83 @@ asio::awaitable<void> debugger_session::handle_stackTrace(const json& packet)
 		});
 	}
 
-	co_await async_send_response(packet, {
+	respond(packet, {
 		{ "stackFrames", stackFrames }
 	});
 }
 
-asio::awaitable<void> debugger_session::handle_scopes(const json& packet)
+void debugger_session::handle_scopes(const json& packet)
 {
-	const auto frameId = packet["arguments"]["frameId"].get<std::uint32_t>();
+	const auto frameId = packet.at("arguments").at("frameId").get<std::uint32_t>();
 	const auto it = _frame_refs.find(frameId);
 	if (it == _frame_refs.end()) {
-		co_await async_send_response(packet, {
+		respond(packet, {
 			{ "error", std::format("Invalid frameId '{}'", frameId) }
 		}, false);
-		co_return;
+		return;
 	}
 
 	auto scopes = json::array();
-	const auto& frame = it->second;
-	if (!frame->f_locals) {
-		PyFrame_FastToLocals(frame);
-	}
+	auto frame = reinterpret_cast<PyFrameObject*>(it->second.get());
+	PyFrame_FastToLocals(frame);
 
 	if (frame->f_locals) {
-		const auto refId = ::pyObjectHash(frame->f_locals);
+		const auto refId = _nextId++;
 		scopes.push_back({
 			{ "name", "Locals" },
 			{ "presentationHint", "locals" },
 			{ "variablesReference", refId }
 		});
-		_var_refs[refId] = frame->f_locals;
+		_var_refs.emplace(refId, PyNewRef::borrow(frame->f_locals));
 	}
 
 	if (frame->f_globals && frame->f_globals != frame->f_locals) {
-		const auto refId = ::pyObjectHash(frame->f_globals);
+		const auto refId = _nextId++;
 		scopes.push_back({
 			{ "name", "Globals" },
 			{ "variablesReference", refId }
 		});
-		_var_refs[refId] = frame->f_globals;
+		_var_refs.emplace(refId, PyNewRef::borrow(frame->f_globals));
 	}
 
-	co_await async_send_response(packet, {
+	respond(packet, {
 		{ "scopes", scopes }
 	});
 }
 
-asio::awaitable<void> debugger_session::handle_variables(const json& packet)
+void debugger_session::handle_variables(const json& packet)
 {
-	const auto varId = packet["arguments"]["variablesReference"].get<std::uint32_t>();
+	const auto varId = packet.at("arguments").at("variablesReference").get<std::uint32_t>();
 	auto it = _var_refs.find(varId);
 	if (it == _var_refs.end()) {
-		co_await async_send_response(packet, {
+		respond(packet, {
 			{ "error", std::format("Invalid variablesReference '{}'", varId) }
 		}, false);
-		co_return;
+		return;
 	}
 
 	// currently only dicts are stored in var_refs
-	PyObject* dict = it->second;
+	// __str__ can change the original dictionary during enumeration.
+	PyNewRef snapshot = PyDict_Copy(it->second);
+	if (!snapshot) {
+		error(packet, "Unable to snapshot dictionary");
+		return;
+	}
 	PyObject* key, * value;
+#if PY_VERSION_HEX >= 0x02050000
+	Py_ssize_t pos = 0;
+#else
 	int pos = 0;
+#endif
 
 	auto variables = json::array();
-	while (PyDict_Next(dict, &pos, &key, &value)) {
+	while (PyDict_Next(snapshot, &pos, &key, &value)) {
 		std::string type;
 		std::uint32_t varId = 0;
-		if (PyInt_Check(value)) {
+		if (PyBool_Check(value)) {
+			type = "bool";
+		}
+		else if (PyInt_Check(value)) {
 			type = "int";
 		}
 		else if (PyFloat_Check(value)) {
@@ -438,55 +393,42 @@ asio::awaitable<void> debugger_session::handle_variables(const json& packet)
 		else if (PyString_Check(value)) {
 			type = "string";
 		}
-		else if (PyBool_Check(value)) {
-			type = "bool";
-		}
 		else if (PyList_Check(value)) {
 			type = "list";
 		}
 		else if (PyDict_Check(value)) {
 			type = "dict";
-			varId = ::pyObjectHash(key);
-			_var_refs[varId] = value;
+			varId = _nextId++;
+			_var_refs.emplace(varId, PyNewRef::borrow(value));
 		}
 		else {
 			type = "object";
 		}
 
-		PyNewRef keyStr = PyObject_Str(key);
-		PyNewRef valueStr = PyObject_Str(value);
 		auto variable = json::object({
-			{ "name", std::string{PyString_AsString(keyStr)} },
+			{ "name", py_utils::string(key) },
 			{ "type", type },
-			{ "value", std::string{PyString_AsString(valueStr)} },
+			{ "value", py_utils::string(value) },
 			{ "variablesReference", varId }
 		});
 
 		variables.push_back(variable);
 	}
 
-	co_await async_send_response(packet, {
+	respond(packet, {
 		{ "variables", variables }
 	});
 }
 
-asio::awaitable<void> debugger_session::handle_source(const json& packet)
+void debugger_session::handle_source(const json& packet)
 {
-	const auto sourceRef = packet["arguments"]["sourceReference"].get<std::uint32_t>();
-	const auto cit = _source_cache.find(sourceRef);
-	if (cit != _source_cache.end()) {
-		co_await async_send_response(packet, {
-			{ "content", cit->second }
-		});
-		co_return;
-	}
-
+	const auto sourceRef = packet.at("arguments").at("sourceReference").get<std::uint32_t>();
 	auto rit = _source_refs.find(sourceRef);
 	if (rit == _source_refs.end()) {
-		co_await async_send_response(packet, {
+		respond(packet, {
 			{ "error", std::format("Invalid source reference '{}'", sourceRef) }
 		}, false);
-		co_return;
+		return;
 	}
 
 	auto visitor = [&](auto&& arg) -> std::string {
@@ -520,150 +462,47 @@ asio::awaitable<void> debugger_session::handle_source(const json& packet)
 		};
 
 	const auto content = std::visit(visitor, rit->second);
-	_source_cache.emplace(sourceRef, content);
-	co_await async_send_response(packet, {
+	respond(packet, {
 		{ "content", content }
 	});
 }
 
-asio::awaitable<void> debugger_session::handle_setBreakpoints(const json& packet)
+void debugger_session::handle_evaluate(const json& packet, PyFrameObject* current)
 {
-	auto path = packet["arguments"]["source"].value("path", std::string());
-	auto response = json::object();
-	if (!path.empty()) {
-		std::ranges::transform(path, path.begin(), [](auto c) { return std::tolower(c); });
-
-		auto& fileBreaks = _debugger.breaks()[path];
-		fileBreaks.clear();
-
-		auto validatedBreaks = json::array();
-		for (const auto& bp : packet["arguments"].value("breakpoints", json::array())) {
-			const auto line = bp["line"].get<std::uint32_t>();
-			fileBreaks[line].push_back(
-				Breakpoint(path, line, false, bp.value("condition", ""))
-			);
-			validatedBreaks.push_back({
-				{ "verified", true }
-			});
+	const auto& args = packet.at("arguments");
+	auto frame = current;
+	if (args.contains("frameId")) {
+		auto it = _frame_refs.find(args.at("frameId").get<std::uint32_t>());
+		if (it == _frame_refs.end()) {
+			error(packet, "Invalid frameId");
+			return;
 		}
-		response["breakpoints"] = validatedBreaks;
+		frame = reinterpret_cast<PyFrameObject*>(it->second.get());
 	}
-
-	co_await async_send_response(packet, response);
-}
-
-asio::awaitable<void> debugger_session::handle_setExceptionBreakpoints(const json& packet)
-{
-	auto exmode = bdb::exception_mode::NEVER;
-	for (const auto& filter : packet["arguments"]["filters"]) {
-		if (filter == "never") {
-			exmode = bdb::exception_mode::NEVER;
-		}
-		else if (filter == "always") {
-			exmode = bdb::exception_mode::ALL_EXCEPTIONS;
-		}
-		else if (filter == "unhandled") {
-			exmode = bdb::exception_mode::UNHANDLED_EXCEPTION;
-		}
-	}
-
-	_debugger.set_exception_mode(exmode);
-
-	co_await async_send_response(packet, {});
-}
-
-asio::awaitable<void> debugger_session::handle_pause(const json& packet)
-{
-	_debugger.pause();
-	co_await async_send_response(packet, {});
-}
-
-asio::awaitable<void> debugger_session::handle_continue(const json& packet)
-{
-	_debugger.set_continue();
-	_debugger.state(debugger::Status::Running);
-	co_await async_send_response(packet, {});
-}
-
-asio::awaitable<void> debugger_session::handle_next(const json& packet)
-{
-	_debugger.set_next(_debugger.current_frame());
-	_debugger.state(debugger::Status::Running);
-	co_await async_send_response(packet, {});
-}
-
-asio::awaitable<void> debugger_session::handle_stepIn(const json& packet)
-{
-	_debugger.set_step();
-	_debugger.state(debugger::Status::Running);
-	co_await async_send_response(packet, {});
-}
-
-asio::awaitable<void> debugger_session::handle_stepOut(const json& packet)
-{
-	_debugger.set_return(_debugger.current_frame());
-	_debugger.state(debugger::Status::Running);
-	co_await async_send_response(packet, {});
-}
-
-asio::awaitable<void> debugger_session::handle_disconnect(const json& packet)
-{
-	co_await async_send_response(packet, {});
-	_socket.close();
-}
-
-asio::awaitable<void> debugger_session::handle_evaluate(const nlohmann::json& packet)
-{
-	if (_debugger.state() != debugger::Status::Stopped) {
-		co_await async_send_response(packet, {
-			{ "error", "can only evaluate when stopped" }
-		}, false);
-		co_return;
-	}
-
-	// this needs some improvement
-	// https://docs.python.org/2.7/faq/extending.html#how-do-i-tell-incomplete-input-from-invalid-input
-	auto expression = packet["arguments"]["expression"].get<std::string>();
-	auto frame = _debugger.current_frame();
-
-	auto result = py_utils::call([&] -> PyObject* {
-		auto code = Py_CompileString(expression.c_str(), "<evaluate>", Py_single_input);
+	PyFrame_FastToLocals(frame);
+	auto expression = args.at("expression").get<std::string>();
+	auto result = py_utils::call([&]() -> PyObject* {
+		PyNewRef code = Py_CompileString(expression.c_str(), "<evaluate>", Py_single_input);
 		if (code) {
-			PyObject* _code = code;
-			auto evalResult = PyEval_EvalCode(reinterpret_cast<PyCodeObject*>(_code), frame->f_globals, frame->f_locals);
-			if (evalResult) {
-				return evalResult;
-			}
+			auto value = PyEval_EvalCode(reinterpret_cast<PyCodeObject*>(code.get()), frame->f_globals, frame->f_locals);
+			if (value)
+				return value;
 		}
 
 		PyErr_Print();
 		return nullptr;
 	});
-
-	std::u8string message;
 	if (!result) {
-		message = result.error();
+		error(packet, std::string(result.error().begin(), result.error().end()));
+		return;
 	}
-	else {
-		PyNewRef pyResult = result->result;
-		if (pyResult && pyResult != Py_None) {
-			auto str = PyObject_Repr(pyResult);
-			message = reinterpret_cast<char8_t*>(PyString_AS_STRING(str));
-			Py_DECREF(str);
-		}
-		else if (!result->err.empty()) {
-			message = result->err;
-		}
-		else if (!result->out.empty()) {
-			message = result->out;
-		}
-		else {
-			message = u8"unable to get result";
-		}
+	auto& output = result->err.empty() ? result->out : result->err;
+	std::string message(output.begin(), output.end());
+	if (!result->result) {
+		error(packet, message.empty() ? "Evaluation failed" : message);
+		return;
 	}
-
-	co_await async_send_response(packet, {
-		{ "result", std::string{ message.begin(), message.end() } },
-		{ "variablesReference", 0 }
-	});
+	if (result->result.get() != Py_None)
+		message = py_utils::string(result->result, true);
+	respond(packet, { {"result", message}, {"variablesReference", 0} });
 }

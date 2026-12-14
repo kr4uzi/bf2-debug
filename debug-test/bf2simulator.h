@@ -2,6 +2,7 @@
 #ifndef _BF2PY_SIM_H_
 #define _BF2PY_SIM_H_
 
+#include <atomic>
 #include <vector>
 #include <string>
 #include <memory>
@@ -20,7 +21,7 @@ namespace bf2py {
 	};
 
 	class bf2simulator {
-		volatile bool _running = false;
+		std::atomic_bool _running = false;
 		std::vector<std::string> _dlls;
 		std::string _mod = "bf2";
 		std::string _adminScript = "default";
@@ -31,7 +32,7 @@ namespace bf2py {
 		void dlls(const std::vector<std::string>& dlls) { _dlls = dlls; }
 
 		// dice::hfe::GameServer::init
-		int run();
+		int run(bool once = false);
 		void stop();
 
 	private:
