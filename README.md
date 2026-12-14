@@ -32,7 +32,11 @@ A explicit -inject of a dll that has this name-schema will disable this behavior
 
 # Windows builds
 
-The [Windows binaries workflow](https://github.com/kr4uzi/bf2-debug/actions/workflows/windows.yml) runs on pull requests, pushes to main, version tags and manual dispatch. Each Win32 artifact includes launcher.exe, debug-test.exe and the debugger DLL named for the selected Python version. Use the archive that matches your installed dice_py.dll.
+Download `bf2-debug.zip` from [Releases](https://github.com/kr4uzi/bf2-debug/releases). Extract all four files together. The launcher selects the debugger DLL for Python 2.3.4 or 2.7.18 based on your installed `dice_py.dll`. The bundled `debug-test.exe` targets original BF2 (2.3.4). The 2.7.18 simulator is available in the separate `bf2-debug-win32-python-2.7.18` Actions artifact.
+
+The [Windows binaries workflow](https://github.com/kr4uzi/bf2-debug/actions/workflows/windows.yml) builds and packages both versions on pull requests, pushes to main, `v*` tags and manual runs. Publishing a release or prerelease with any tag name also runs the workflow and attaches `bf2-debug.zip` after both builds and the simulator test pass.
+
+To add a missing ZIP to an existing release, select **Run workflow** on `main` and enter the exact release tag in `release_tag`. This builds the tagged source and preserves existing assets. Leave the field blank for a build without a release upload.
 
 The build uses the matching upstream CPython headers and a small [import definition](ci/python-imports.def) for the Python symbols the projects use. The artifacts do not contain BF2 files or a replacement Python runtime. For local development, configure.ps1 continues to generate the import library from your installed DLL.
 
