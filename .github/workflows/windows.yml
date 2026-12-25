@@ -6,7 +6,7 @@ on:
     tags: ['v*']
   pull_request:
   release:
-    types: [published]
+    types: [published, released]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -20,6 +20,8 @@ permissions:
 jobs:
   build:
     name: Win32 / Python ${{ matrix.python }}
+    # New stable releases emit both events. Use 'published' only for prereleases.
+    if: github.event.action != 'published' || github.event.release.prerelease
     runs-on: windows-2022
     timeout-minutes: 45
     strategy:
@@ -155,6 +157,7 @@ jobs:
     name: Attach bf2-debug.zip to the release
     needs: package
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    concurrency: release-${{ github.event.release.id || inputs.release_tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -168,4 +171,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-        run: gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" bf2-debug.zip
+        run: >-
+          gh release upload --repo "$GITHUB_REPOSITORY"
+          ${{ github.event.action == 'released' && '--clobber' || '' }}
+          -- "$RELEASE_TAG" bf2-debug.zip
