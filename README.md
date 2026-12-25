@@ -9,10 +9,25 @@ The project is split into three subprojects:
 - a bf2 simulator which simulates the bf2 startup sequence with the bf2py-debug.dll injected
 - a launcher which starts the battlefield 2 server and injects the debugger dll
 
-# debugging battlefield 2
-1. double-click launcher.exe (launches bf2_w32ded.exe detected from local > server (registry) > client (registry))
-2. Launch VS-Code: right-click <bf2-path>\python > "Open with Code"
-3. open "Run and Debug" (ctrl+shift+d) > Add Configuration... > Remote Attach > localhost (default) > 5678 (default)
+# Debug Battlefield 2 in VS Code
+
+## One-time setup
+
+1. Download `bf2-debug.zip` from [Releases](https://github.com/kr4uzi/bf2-debug/releases) and extract all four files into one folder.
+2. Install Microsoft's [Python Debugger](https://marketplace.visualstudio.com/items?itemName=ms-python.debugpy) extension in VS Code. Open the `python` folder inside your BF2 server installation.
+3. Open **Run and Debug** (`Ctrl+Shift+D`). Create a `launch.json` file or add a configuration to the existing one. Choose **Python Debugger** → **Remote Attach**, enter `127.0.0.1` and port `5678`, then save the file.
+
+## Each debugging session
+
+1. Double-click `launcher.exe` in the extracted folder. It starts `bf2_w32ded.exe` and waits for VS Code before running the first Python script.
+2. Set a breakpoint in a BF2 script. In **Run and Debug**, select **Python Debugger: Remote Attach** and press **F5**.
+3. VS Code stops at the start of the first script. Press **F5** again to continue to your breakpoint.
+
+If the launcher cannot find the server, open PowerShell in the extracted folder and specify the directory containing `bf2_w32ded.exe`.
+
+~~~powershell
+.\launcher.exe "-bf2path=C:\Battlefield 2 Server"
+~~~
 
 # parameters
 The launcher accepts the following parameters:
@@ -32,7 +47,7 @@ A explicit -inject of a dll that has this name-schema will disable this behavior
 
 # Windows builds
 
-Download `bf2-debug.zip` from [Releases](https://github.com/kr4uzi/bf2-debug/releases). Extract all four files together. The launcher selects the debugger DLL for Python 2.3.4 or 2.7.18 based on your installed `dice_py.dll`. The bundled `debug-test.exe` targets original BF2 (2.3.4). The 2.7.18 simulator is available in the separate `bf2-debug-win32-python-2.7.18` Actions artifact.
+The launcher selects the debugger DLL for Python 2.3.4 or 2.7.18 based on your installed `dice_py.dll`. The bundled `debug-test.exe` targets original BF2 (2.3.4). The 2.7.18 simulator is available in the separate `bf2-debug-win32-python-2.7.18` Actions artifact.
 
 The [Windows binaries workflow](https://github.com/kr4uzi/bf2-debug/actions/workflows/windows.yml) builds and packages both versions on pull requests, pushes to main, `v*` tags and manual runs. Publishing a release or prerelease with any tag name also runs the workflow and attaches `bf2-debug.zip` after the builds, simulator checks and dedicated server tests pass.
 
