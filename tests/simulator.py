@@ -44,6 +44,26 @@ def shutdown():
 """
 
 
+# Run only with the debugger loaded. Keep the line markers above stable.
+OUTPUT_INIT = """
+def init():
+    import host, sys
+    assert host.pmgr_getPlayers() == []
+    host.log('from host')
+    sys.stdout.write('split ')
+    sys.stdout.write('stdout\\x00tail\\n')
+    sys.stderr.write('from stderr\\n')
+    sys.stderr.flush()
+    for args in ((), (123,)):
+        try:
+            host.log(*args)
+        except (IndexError, TypeError):
+            pass
+        else:
+            raise AssertionError('invalid host.log call accepted')
+"""
+
+
 def line(marker):
     return next(i for i, s in enumerate(ADMIN.splitlines(), 1) if s.endswith('# ' + marker))
 
@@ -54,6 +74,7 @@ class Client:
         self.stream = sock.makefile('rb')
         self.sent = self.received = 0
         self.stops = []
+        self.output = []
 
     def read(self):
         header = self.stream.readline()
@@ -64,6 +85,8 @@ class Client:
         assert packet['seq'] == self.received
         if packet.get('event') == 'stopped':
             self.stops.append(packet['body'])
+        elif packet.get('event') == 'output':
+            self.output.append(packet['body']['output'])
         return packet
 
     def request(self, command, **args):
@@ -106,7 +129,10 @@ def connect(process):
 def test_debugger(root, exe, dll, abrupt):
     marker = root / 'shutdown.txt'
     marker.unlink(missing_ok=True)
-    process = subprocess.Popen([exe, '-once', '-inject=' + str(dll)], cwd=root)
+    command = [exe, '-once', '-inject=' + str(dll)]
+    if abrupt:
+        command.append('+pyDebugForwardOutput=1')
+    process = subprocess.Popen(command, cwd=root)
     try:
         with connect(process) as sock:
             client = Client(sock)
@@ -131,6 +157,10 @@ def test_debugger(root, exe, dll, abrupt):
 
                 set_breakpoints(dict(line=line('first'), condition='x == 1'))
                 frames = resume('breakpoint', 'first')
+                # The two pipe readers can deliver output in either order.
+                expected = {'[bf2] from host\n', 'split stdout\x00tail\n', 'from stderr\n'}
+                while not expected.issubset(client.output):
+                    client.read()
                 assert frames[0]['id'] != frames[1]['id']
                 values = client.locals(frames[0])
                 assert values['x']['value'] == '1'
@@ -187,10 +217,10 @@ def main(artifacts, runtime, stdlib):
         for stage in ('init', 'update', 'shutdown'):
             write_admin(ADMIN + '\ndef %s():\n    raise RuntimeError("expected")\n' % stage)
             assert once() == 1, stage
-        write_admin(ADMIN)
+        write_admin(ADMIN + OUTPUT_INIT)
         for abrupt in (False, True):
             test_debugger(root, exe, dll, abrupt)
-        print('Simulator exit codes and both disconnect paths passed.')
+        print('Simulator exit codes, debugger output and both disconnect paths passed.')
 
 
 if __name__ == '__main__':

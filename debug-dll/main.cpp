@@ -3,11 +3,12 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#include <io.h>
 #include <detours/detours.h>
 #endif
 #include <type_traits>
 #include <print>
-#include <functional>
+#include <string_view>
 #include <map>
 #include "debug_server.h"
 #include "debugger.h"
@@ -24,7 +25,7 @@ bf2py::debugger g_debug;
 bf2py::debug_server g_server(g_debug);
 bf2py::output_redirect g_stdout_redirect, g_stderr_redirect;
 
-void output_callback(std::u8string msg) {
+void output_callback(const bf2py::output_redirect& source, std::u8string msg) {
     msg += u8'\n';
 
 #ifdef _WIN32
@@ -39,28 +40,36 @@ void output_callback(std::u8string msg) {
 
     g_debug.log(msg);
     if (forwardOutput) {
-        ::_write(g_stdout_redirect.output_fd(), msg.data(), msg.size());
+        ::_write(source.output_fd(), msg.data(), static_cast<unsigned>(msg.size()));
     }
+}
+
+void redirect_console(std::FILE* stream, bf2py::output_redirect& redirect)
+{
+    if (redirect.output_fd() >= 0)
+        return;
+
+    // Configure buffering immediately after reopening the CRT stream.
+    std::FILE* file;
+    if (::freopen_s(&file, "CONOUT$", "w", stream) != 0 ||
+        std::setvbuf(file, nullptr, _IONBF, 0) != 0) {
+        ::OutputDebugStringA("bf2py: could not initialize console stream\n");
+        return;
+    }
+
+    redirect.callback([&redirect](std::u8string line) {
+        output_callback(redirect, std::move(line));
+    });
+    if (!redirect.start(file))
+        ::OutputDebugStringA("bf2py: could not redirect console stream\n");
 }
 
 BOOL __stdcall allocConsole()
 {
-    // note: anything printed (print/cout/printf) until this point is not visible
-	auto res = bf2_AllocConsole();
-    
-    // stdout needs to be reinitialized after the console is allocated
-    FILE* f;
-    if (::freopen_s(&f, "CONOUT$", "w", stderr) == 0) {
-        g_stderr_redirect.callback(output_callback);
-        g_stderr_redirect.start(stderr);
-    }
-
-    if (::freopen_s(&f, "CONOUT$", "w", stdout) == 0) {
-        g_stdout_redirect.callback(output_callback);
-        g_stdout_redirect.start(stdout);
-    }
-
-	return res;
+    auto res = bf2_AllocConsole();
+    redirect_console(stderr, g_stderr_redirect);
+    redirect_console(stdout, g_stdout_redirect);
+    return res;
 }
 static_assert(std::is_same_v<decltype(bf2_AllocConsole), decltype(&allocConsole)>, "bf2 and pydebug AllocConsole signature must match");
 
@@ -84,22 +93,29 @@ std::string error_message_from_error_code(DWORD errorCode)
 
 namespace {
     struct redirector : PyObject {
-        std::function<void(const char*)> callback;
-
-        redirector() = default;
-        ~redirector() = default;
+        std::FILE* stream;
     };
 
-    PyObject* redirector_write(PyObject* _self, PyObject* text) {
-        auto self = static_cast<redirector*>(_self);
-        auto str = PyString_AsString(text);
-        if (!str)
+    PyObject* redirector_write(PyObject* self, PyObject* text) {
+        const char* data = PyString_AsString(text);
+        if (!data)
             return nullptr;
-        self->callback(str);
+        const auto length = PyString_Size(text);
+        if (length < 0)
+            return nullptr;
+        const auto size = static_cast<std::size_t>(length);
+        if (std::fwrite(data, 1, size, static_cast<redirector*>(self)->stream) != size) {
+            PyErr_SetString(PyExc_IOError, "Failed to write to debugger stream");
+            return nullptr;
+        }
         Py_RETURN_NONE;
     }
 
-    PyObject* redirector_flush(PyObject* _self, PyObject* text) {
+    PyObject* redirector_flush(PyObject* self, PyObject*) {
+        if (std::fflush(static_cast<redirector*>(self)->stream) != 0) {
+            PyErr_SetString(PyExc_IOError, "Failed to flush debugger stream");
+            return nullptr;
+        }
         Py_RETURN_NONE;
     }
 
@@ -114,9 +130,7 @@ namespace {
         .tp_name = (char*)"bf2py.redirector",
         .tp_basicsize = sizeof(redirector),
         .tp_dealloc = [](PyObject* _self) {
-            auto self = static_cast<redirector*>(_self);
-            self->~redirector();
-            redirector_type.tp_free(self);
+            redirector_type.tp_free(_self);
         },
         .tp_flags = Py_TPFLAGS_DEFAULT,
         .tp_methods = redirector_methods
@@ -139,13 +153,7 @@ void pyInitialize()
                 continue;
             }
 
-            new (redirect) redirector();
-
-            redirect->ob_refcnt = 1;
-            redirect->ob_type = &redirector_type;
-            redirect->callback = [stream](const char* str) {
-                std::print(stream, "{}", str);
-            };
+            redirect->stream = stream;
 
             if (PySys_SetObject(const_cast<char*>(name), redirect) != 0) {
                 std::println(stderr, "failed to set sys.{}", name);
@@ -175,15 +183,17 @@ PyCFunction bf2_logWrite = nullptr;
 PyObject* logWrite(PyObject* self, PyObject* args)
 {
     auto item = PyTuple_GetItem(args, 0);
+    if (!item)
+        return nullptr;
     auto str = PyString_AsString(item);
+    if (!str)
+        return nullptr;
 
-	g_debug.log(std::format("[bf2] {}\n", str));
-
-    if (bf2_logWrite) {
-		return bf2_logWrite(self, args);
-    }
-
-    Py_RETURN_NONE;
+    const auto size = PyString_Size(item);
+    if (size < 0)
+        return nullptr;
+    g_debug.log(std::format("[bf2] {}\n", std::string_view(str, static_cast<std::size_t>(size))));
+    return bf2_logWrite(self, args);
 }
 
 #if PY_MAJOR_VERSION == 2 && PY_MINOR_VERSION < 7
@@ -192,17 +202,20 @@ PyObject* pyInitModule4(char* name, PyMethodDef* methods, char* doc, PyObject* s
 PyObject* pyInitModule4(const char* name, PyMethodDef* methods, const char* doc, PyObject* self, int apiver)
 #endif
 {
-	if (std::strcmp(name, "host") == 0) {
-        bf2_logWrite = methods[0].ml_meth;
-		methods[0].ml_meth = logWrite;
-
+    if (std::strcmp(name, "host") == 0) {
         std::map<std::string, PyCFunction> fns;
-        for (auto i = methods; i != nullptr && i->ml_name != nullptr; i++) {
-            fns.emplace(i->ml_name, i->ml_meth);
+        for (auto method = methods; method && method->ml_name; ++method) {
+            // The host method order can vary. Never hook an unrelated function
+            // or save our own wrapper as its original on repeated registration.
+            if (std::strcmp(method->ml_name, "log") == 0 && method->ml_flags == METH_VARARGS &&
+                method->ml_meth && method->ml_meth != logWrite) {
+                bf2_logWrite = method->ml_meth;
+                method->ml_meth = logWrite;
+            }
+            fns.emplace(method->ml_name, method->ml_meth);
         }
-
         g_debug.setHostModule(fns);
-	}
+    }
 
 	return bf2_Py_InitModule4(name, methods, doc, self, apiver);
 }
@@ -218,9 +231,9 @@ static_assert(std::is_same_v<decltype(bf2_PyEval_InitThreads), decltype(&pyEval_
 void pyFinalize()
 {
     g_debug.disable_trace();
-    g_server.stop();
     g_stdout_redirect.stop();
     g_stderr_redirect.stop();
+    g_server.stop();
 
     bf2_Py_Finalize();
 }
