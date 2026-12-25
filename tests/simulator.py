@@ -115,10 +115,10 @@ class Client:
         return self.variables(scopes[0]['variablesReference'])
 
 
-def connect(process):
-    deadline = time.monotonic() + 15
+def connect(process, timeout=15):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        assert process.poll() is None, ('simulator exited before attach', process.returncode)
+        assert process.poll() is None, (process.args[0], 'exited before attach', process.returncode)
         try:
             return socket.create_connection(('127.0.0.1', 5678), timeout=10)
         except ConnectionRefusedError:

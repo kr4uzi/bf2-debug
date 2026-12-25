@@ -17,6 +17,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BF2_PYTHON_REF: 59b36924bbe20e8b561379e506e83e8ac66f1af0
+
 jobs:
   build:
     name: Win32 / Python ${{ matrix.python }}
@@ -74,7 +77,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: kr4uzi/bf2-python
-          ref: 9d87d0842f32cbfbffd3d63f1605e2cdebdbd725
+          ref: ${{ env.BF2_PYTHON_REF }}
           path: bf2-python
           sparse-checkout: tests/originals.py
           sparse-checkout-cone-mode: false
@@ -108,9 +111,45 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
+  dedicated:
+    name: BF2 1.5 / ${{ matrix.runtime }} / 120s breakpoint
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runtime: original
+            python: '2.3.4'
+          - runtime: '2.3.4'
+            python: '2.3.4'
+          - runtime: '2.7.18'
+            python: '2.7.18'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: tests
+      - uses: actions/checkout@v6
+        with:
+          repository: kr4uzi/bf2-python
+          ref: ${{ env.BF2_PYTHON_REF }}
+          path: bf2-python
+          sparse-checkout: tests
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bf2-debug-win32-python-${{ matrix.python }}
+          path: artifacts
+      - name: Hold, inspect, resume and disconnect on Strike at Karkand
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bf2-python/tests
+        run: python tests/dedicated.py artifacts ${{ matrix.runtime }}
+
   package:
     name: Package bf2-debug.zip
-    needs: build
+    needs: dedicated
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
