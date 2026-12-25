@@ -69,23 +69,6 @@ jobs:
           copy bin\launcher.exe artifacts\ || exit /b 1
           copy bin\debug-test.exe artifacts\ || exit /b 1
 
-      - name: Get the pinned BF2 installer reader
-        if: matrix.python == '2.3.4'
-        uses: actions/checkout@v6
-        with:
-          repository: kr4uzi/bf2-python
-          ref: 9d87d0842f32cbfbffd3d63f1605e2cdebdbd725
-          path: bf2-python
-          sparse-checkout: tests/originals.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Exercise the simulator and DAP on the original DICE Python 2.3.4
-        if: matrix.python == '2.3.4'
-        env:
-          PYTHONPATH: ${{ github.workspace }}/bf2-python/tests
-        run: python tests/simulator.py artifacts --bf2
-
       - name: Exercise the simulator and DAP on stock 32-bit CPython
         if: matrix.python == '2.7.18'
         shell: pwsh
@@ -108,9 +91,45 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
+  dedicated:
+    name: BF2 1.5 / ${{ matrix.runtime }} / 120s breakpoint
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runtime: original
+            python: '2.3.4'
+          - runtime: '2.3.4'
+            python: '2.3.4'
+          - runtime: '2.7.18'
+            python: '2.7.18'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: tests
+      - uses: actions/checkout@v6
+        with:
+          repository: kr4uzi/bf2-python
+          ref: 1be818aae6be1a4a1ec9126856cdec085f730f4e  # bf2-python v.1.1.1
+          path: bf2-python
+          sparse-checkout: tests
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bf2-debug-win32-python-${{ matrix.python }}
+          path: artifacts
+      - name: Run the simulator, then pause and resume on Strike at Karkand
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bf2-python/tests
+        run: python tests/dedicated.py artifacts ${{ matrix.runtime }} --simulator
+
   package:
     name: Package bf2-debug.zip
-    needs: build
+    needs: dedicated
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

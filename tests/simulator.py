@@ -1,4 +1,4 @@
-"""End-to-end test with the original BF2 runtime or stock x86 CPython, the built DLL and a tiny mock BF2 mod."""
+"""End-to-end test with a BF2 runtime or stock x86 CPython, the built DLL and a tiny mock BF2 mod."""
 from pathlib import Path
 import json
 import shutil
@@ -115,10 +115,10 @@ class Client:
         return self.variables(scopes[0]['variablesReference'])
 
 
-def connect(process):
-    deadline = time.monotonic() + 15
+def connect(process, timeout=15):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        assert process.poll() is None, ('simulator exited before attach', process.returncode)
+        assert process.poll() is None, (process.args[0], 'exited before attach', process.returncode)
         try:
             return socket.create_connection(('127.0.0.1', 5678), timeout=10)
         except ConnectionRefusedError:
@@ -210,9 +210,12 @@ def main(artifacts, runtime, stdlib=None):
         exe = Path(shutil.copy(artifacts / 'debug-test.exe', root))
         dll = Path(shutil.copy(next(artifacts.glob('bf2py*-debug.dll')), root))
         if stdlib is None:
-            # Keep DICE's compressed ZIP and both runtime dependencies intact.
+            # Keep the matching runtime and compressed ZIP together.
             for name in ('dice_py.dll', 'MSVCR71.dll', 'zlib122.dll', 'pylib-2.3.4.zip'):
                 shutil.copy(runtime / name, root)
+            (root / 'python').mkdir()
+            for extension in (runtime / 'python').glob('*.pyd'):
+                shutil.copy(extension, root / 'python')
         else:
             shutil.copy(runtime, root / 'dice_py.dll')
             with zipfile.ZipFile(root / 'pylib-2.3.4.zip', 'w') as archive:

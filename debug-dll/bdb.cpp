@@ -164,7 +164,13 @@ std::string bdb::normalize_path(const std::string& filename)
 		return filename;
 	}
 
-	auto path = std::filesystem::absolute(filename).lexically_normal().make_preferred().string();
+	// The client can use an 8.3 alias while BF2 imports from the long path.
+	// ZIP members and pending breakpoints may have no file on disk.
+	std::error_code ec;
+	auto resolved = std::filesystem::canonical(filename, ec);
+	if (ec)
+		resolved = std::filesystem::absolute(filename).lexically_normal();
+	auto path = resolved.make_preferred().string();
 	std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 	return path;
 }

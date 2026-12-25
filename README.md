@@ -34,7 +34,7 @@ A explicit -inject of a dll that has this name-schema will disable this behavior
 
 Download `bf2-debug.zip` from [Releases](https://github.com/kr4uzi/bf2-debug/releases). Extract all four files together. The launcher selects the debugger DLL for Python 2.3.4 or 2.7.18 based on your installed `dice_py.dll`. The bundled `debug-test.exe` targets original BF2 (2.3.4). The 2.7.18 simulator is available in the separate `bf2-debug-win32-python-2.7.18` Actions artifact.
 
-The [Windows binaries workflow](https://github.com/kr4uzi/bf2-debug/actions/workflows/windows.yml) builds and packages both versions on pull requests, pushes to main, `v*` tags and manual runs. Publishing a release or prerelease with any tag name also runs the workflow and attaches `bf2-debug.zip` after both builds and their simulator tests pass.
+The [Windows binaries workflow](https://github.com/kr4uzi/bf2-debug/actions/workflows/windows.yml) builds and packages both versions on pull requests, pushes to main, `v*` tags and manual runs. Publishing a release or prerelease with any tag name also runs the workflow and attaches `bf2-debug.zip` after the builds, simulator checks and dedicated server tests pass.
 
 To add a missing ZIP to an existing release, select **Run workflow** on `main` and enter the exact release tag in `release_tag`. This builds the tagged source and preserves existing assets. Leave the field blank for a build without a release upload.
 
@@ -48,15 +48,30 @@ Note: You can to this process manually by editing the bf2.props file and install
 # testing
 Run debug-test.exe from the server directory with the matching dice_py.dll available. Pass -once to initialize the host and admin module, run one update and shut down. A successful run returns 0. Initialization, update or shutdown failure returns 1. Omit -once to keep the normal update loop.
 
-Both Windows CI jobs run [tests/simulator.py](tests/simulator.py) with a temporary test mod. They check simulator exit codes, breakpoints, variables, Python stdout and stderr, `host.log`, disconnects, output delivery at shutdown and exit with an unresponsive client. A full server startup remains a separate integration test.
+The Windows jobs run [tests/simulator.py](tests/simulator.py) with a temporary test mod. They check simulator exit codes, breakpoints, variables, Python stdout and stderr, `host.log`, disconnects, output delivery at shutdown and exit with an unresponsive client.
 
-The 2.3.4 job uses the [pinned bf2-python installer reader](https://github.com/kr4uzi/bf2-python/blob/9d87d0842f32cbfbffd3d63f1605e2cdebdbd725/tests/originals.py) to download the BF2 1.5 unranked Windows server and verify SHA-256 hashes. It runs the simulator with the original `dice_py.dll`, `pylib-2.3.4.zip`, `MSVCR71.dll` and `zlib122.dll` in a temporary directory. The installer and server never run and the original files stay out of the artifacts.
+The dedicated server jobs use the [pinned bf2-python installer reader](https://github.com/kr4uzi/bf2-python/blob/1be818aae6be1a4a1ec9126856cdec085f730f4e/tests/originals.py) to download the BF2 1.5 unranked Windows server and verify SHA-256 hashes. Each job runs the simulator against its selected `dice_py.dll` and matching ZIP before launching the server. The 2.7.18 build also tests stock x86 CPython. The installer never runs. All original files stay out of the artifacts.
 
 To repeat either test locally with Python 3, use the matching build artifact directory and an installed BF2 server or stock 32-bit CPython 2.7.18.
 
 ~~~powershell
 python tests/simulator.py artifacts 'C:\Battlefield 2 Server'
 python tests/simulator.py artifacts C:\Python27\python27.dll C:\Python27\Lib
+~~~
+
+### Dedicated server breakpoints
+
+[tests/dedicated.py](tests/dedicated.py) starts the original BF2 1.5 `bf2_w32ded.exe` through the packaged launcher on loopback. CI tests the original DICE runtime and the [2.3.4 and 2.7.18 Release builds](https://github.com/kr4uzi/bf2-python/releases/tag/v.1.1.1). It checks the downloads against SHA-256 pins and uses a fresh temporary server directory for each run.
+
+The test stops in the admin script during play on Strike at Karkand. The debugger resolves Windows short and long paths to the same source file. It reads the frame and calls the game API before and after 120 seconds without DAP traffic. It resumes for another 150 updates, disconnects at the second stop and checks that BF2 completes both callbacks and exits cleanly.
+
+To try a longer pause on Windows, extract `bf2-debug.zip` into `artifacts` and run the following commands from this repository. Choose `original`, `2.3.4` or `2.7.18`. Set `BF2_SERVER_INSTALLER` to the pinned installer path to reuse a local download. Add `--simulator` when using the matching per-version Actions artifact to run both tests.
+
+~~~powershell
+git clone https://github.com/kr4uzi/bf2-python.git bf2-python
+git -C bf2-python checkout --detach 1be818aae6be1a4a1ec9126856cdec085f730f4e
+$env:PYTHONPATH = "$PWD/bf2-python/tests"
+python tests/dedicated.py artifacts original --hold 600
 ~~~
 
 The [output redirection tests](tests/output_redirect_test.cpp) run independently on Windows, Linux and macOS. The full debugger DLL targets Win32. The standalone test can be built and run with GCC 14.
