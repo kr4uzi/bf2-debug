@@ -18,6 +18,7 @@ EXPORTS
     PyEval_RestoreThread
     PyEval_SaveThread
     PyEval_SetTrace
+    PyExc_IOError DATA
     PyFloat_Type DATA
     PyFrame_FastToLocals
     PyImport_ImportModule

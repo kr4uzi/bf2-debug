@@ -1,0 +1,43 @@
+name: Output redirection
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  redirect:
+    name: Redirector / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26-intel, windows-2022]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build on Linux and macOS
+        if: runner.os != 'Windows'
+        run: |
+          compiler=c++
+          if [ "$RUNNER_OS" = Linux ]; then compiler=g++-14; fi
+          "$compiler" -std=c++23 -Wall -Wextra -Werror -pthread -Idebug-dll \
+            debug-dll/output_redirect.cpp tests/output_redirect_test.cpp -o redirect-test
+
+      - name: Build on Win32
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=x86 -host_arch=x64 || exit /b 1
+          cl /nologo /std:c++latest /EHsc /MT /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS /Idebug-dll debug-dll\output_redirect.cpp tests\output_redirect_test.cpp /Fe:redirect-test.exe
+
+      - name: Exercise capture, forwarding and restoration
+        timeout-minutes: 1
+        run: ./redirect-test

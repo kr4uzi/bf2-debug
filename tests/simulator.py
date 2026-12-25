@@ -44,6 +44,26 @@ def shutdown():
 """
 
 
+# Run only with the debugger loaded. Keep the line markers above stable.
+OUTPUT_INIT = """
+def init():
+    import host, sys
+    assert host.pmgr_getPlayers() == []
+    host.log('from host')
+    sys.stdout.write('split ')
+    sys.stdout.write('stdout\\x00tail\\n')
+    sys.stderr.write('from stderr\\n')
+    sys.stderr.flush()
+    for args in ((), (123,)):
+        try:
+            host.log(*args)
+        except (IndexError, TypeError):
+            pass
+        else:
+            raise AssertionError('invalid host.log call accepted')
+"""
+
+
 def line(marker):
     return next(i for i, s in enumerate(ADMIN.splitlines(), 1) if s.endswith('# ' + marker))
 
@@ -54,6 +74,7 @@ class Client:
         self.stream = sock.makefile('rb')
         self.sent = self.received = 0
         self.stops = []
+        self.output = []
 
     def read(self):
         header = self.stream.readline()
@@ -64,6 +85,8 @@ class Client:
         assert packet['seq'] == self.received
         if packet.get('event') == 'stopped':
             self.stops.append(packet['body'])
+        elif packet.get('event') == 'output':
+            self.output.append(packet['body']['output'])
         return packet
 
     def request(self, command, **args):
@@ -103,10 +126,13 @@ def connect(process):
     raise TimeoutError('debugger did not start')
 
 
-def test_debugger(root, exe, dll, abrupt):
+def test_debugger(root, exe, dll, mode):
     marker = root / 'shutdown.txt'
     marker.unlink(missing_ok=True)
-    process = subprocess.Popen([exe, '-once', '-inject=' + str(dll)], cwd=root)
+    command = [exe, '-once', '-inject=' + str(dll)]
+    if mode == 'abrupt':
+        command.append('+pyDebugForwardOutput=1')
+    process = subprocess.Popen(command, cwd=root)
     try:
         with connect(process) as sock:
             client = Client(sock)
@@ -116,6 +142,22 @@ def test_debugger(root, exe, dll, abrupt):
                 client.request('setExceptionBreakpoints', filters=['unhandled'])
                 client.request('configurationDone')
                 tid = client.stop('entry')
+                if mode in ('drain', 'stalled'):
+                    # Stay connected through Py_Finalize. A slow client must
+                    # not prevent process exit, even with a full send buffer.
+                    if mode == 'stalled':
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+                    client.request('continue', threadId=tid)
+                    if mode == 'drain':
+                        while 'last line\n' not in client.output:
+                            client.read()
+                        assert client.output.count('x' * 16384 + '\n') == 16
+                        assert client.stream.read(1) == b'', 'expected an orderly TCP shutdown'
+                        sock.shutdown(socket.SHUT_WR)
+                    assert process.wait(timeout=10) == 0
+                    assert marker.exists(), 'shutdown did not run'
+                    return
+
                 source = {'path': str(root / 'admin' / 'default.py')}
 
                 def set_breakpoints(*items):
@@ -131,6 +173,10 @@ def test_debugger(root, exe, dll, abrupt):
 
                 set_breakpoints(dict(line=line('first'), condition='x == 1'))
                 frames = resume('breakpoint', 'first')
+                # The two pipe readers can deliver output in either order.
+                expected = {'[bf2] from host\n', 'split stdout\x00tail\n', 'from stderr\n'}
+                while not expected.issubset(client.output):
+                    client.read()
                 assert frames[0]['id'] != frames[1]['id']
                 values = client.locals(frames[0])
                 assert values['x']['value'] == '1'
@@ -148,7 +194,7 @@ def test_debugger(root, exe, dll, abrupt):
                 # The caught exception must not stop us before the last line.
                 frames = resume('breakpoint', 'last')
                 assert client.locals(frames[0])['x']['value'] == '3'
-                if not abrupt:
+                if mode == 'disconnect':
                     client.request('disconnect')
         assert process.wait(timeout=10) == 0
         assert marker.exists(), 'shutdown did not run'
@@ -187,10 +233,19 @@ def main(artifacts, runtime, stdlib):
         for stage in ('init', 'update', 'shutdown'):
             write_admin(ADMIN + '\ndef %s():\n    raise RuntimeError("expected")\n' % stage)
             assert once() == 1, stage
-        write_admin(ADMIN)
-        for abrupt in (False, True):
-            test_debugger(root, exe, dll, abrupt)
-        print('Simulator exit codes and both disconnect paths passed.')
+        write_admin(ADMIN + OUTPUT_INIT)
+        for mode in ('disconnect', 'abrupt'):
+            test_debugger(root, exe, dll, mode)
+        for mode, count in (('drain', 16), ('stalled', 256)):
+            write_admin(ADMIN + """
+def shutdown():
+    import sys
+    open('shutdown.txt', 'w').close()
+    sys.stdout.write(('x' * 16384 + '\\n') * %d)
+    sys.stdout.write('last line')
+""" % count)
+            test_debugger(root, exe, dll, mode)
+        print('Simulator exit codes, output, disconnects and connected shutdown passed.')
 
 
 if __name__ == '__main__':

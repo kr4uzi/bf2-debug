@@ -182,21 +182,24 @@ bool bf2simulator::createHostModule()
 {
 	static bf2simulator* instance = this;
 	static PyMethodDef host_methods[] = {
-		{ (char*)"log", [](PyObject * self, PyObject * args)
-			{
-				auto item = PyTuple_GetItem(args, 0);
-				auto str = PyString_AsString(item);
-				std::println("[host] {}", str);
-
-				Py_RETURN_NONE;
-			}, METH_VARARGS, nullptr
-		},
 		// rcon_invoke
 		// rcon_feedback
 		// pmgr_getNumberOfPlayers
 		{ (char*)"pmgr_getPlayers", [](PyObject * self, PyObject * args)
 			{
 				return PyList_New(0);
+			}, METH_VARARGS, nullptr
+		},
+		// Exercise host.log lookup independently of registration order.
+		{ (char*)"log", [](PyObject * self, PyObject * args) -> PyObject*
+			{
+				auto item = PyTuple_GetItem(args, 0);
+				auto str = item ? PyString_AsString(item) : nullptr;
+				if (!str)
+					return nullptr;
+				std::println("[host] {}", str);
+
+				Py_RETURN_NONE;
 			}, METH_VARARGS, nullptr
 		},
 		// pmgr_getCommander

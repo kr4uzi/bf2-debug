@@ -1,5 +1,6 @@
 #pragma once
 #include "asio.h"
+#include <memory>
 #include <thread>
 
 namespace bf2py {
@@ -7,6 +8,9 @@ namespace bf2py {
 	class debug_server {
 		debugger& _debugger;
 		asio::io_context _ctx;
+		struct connection;
+		asio::ip::tcp::acceptor _acceptor{_ctx};
+		std::weak_ptr<connection> _peer;
 		std::jthread _runner;
 		asio::awaitable<void> run();
 

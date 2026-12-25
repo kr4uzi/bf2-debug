@@ -48,12 +48,19 @@ Note: You can to this process manually by editing the bf2.props file and install
 # testing
 Run debug-test.exe from the server directory with the matching dice_py.dll available. Pass -once to initialize the host and admin module, run one update and shut down. A successful run returns 0. Initialization, update or shutdown failure returns 1. Omit -once to keep the normal update loop.
 
-The Python 2.7.18 CI job runs [tests/simulator.py](tests/simulator.py) against a temporary test mod and a stock Win32 CPython DLL. It checks the simulator exit codes and drives the built debugger over loopback, including an abrupt disconnect while stopped. The 2.3.4 job checks compilation and linking only. A smoke test with the real server is still needed for both builds.
+The Python 2.7.18 CI job runs [tests/simulator.py](tests/simulator.py) against a temporary test mod and a stock Win32 CPython DLL. It checks the simulator exit codes, Python stdout and stderr, `host.log` output and both clean and abrupt debugger disconnects while stopped. It also checks delivery at shutdown and exit with an unresponsive client. The 2.3.4 job checks compilation and linking only. A smoke test with the real server is still needed for both builds.
 
 To repeat the automated test on Windows, use Python 3 with the built artifact folder, a stock 32-bit Python 2.7.18 DLL and its standard library.
 
 ~~~powershell
 python tests/simulator.py artifacts C:\Python27\python27.dll C:\Python27\Lib
+~~~
+
+The [output redirection tests](tests/output_redirect_test.cpp) run independently on Windows, Linux and macOS. The full debugger DLL targets Win32. The standalone test can be built and run with GCC 14.
+
+~~~sh
+g++ -std=c++23 -pthread -Idebug-dll debug-dll/output_redirect.cpp tests/output_redirect_test.cpp -o redirect-test
+./redirect-test
 ~~~
 
 # TODOs
