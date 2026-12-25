@@ -191,7 +191,7 @@ bool bf2simulator::createHostModule()
 			}, METH_VARARGS, nullptr
 		},
 		// Exercise host.log lookup independently of registration order.
-		{ (char*)"log", [](PyObject * self, PyObject * args)
+		{ (char*)"log", [](PyObject * self, PyObject * args) -> PyObject*
 			{
 				auto item = PyTuple_GetItem(args, 0);
 				auto str = item ? PyString_AsString(item) : nullptr;

@@ -126,11 +126,11 @@ def connect(process):
     raise TimeoutError('debugger did not start')
 
 
-def test_debugger(root, exe, dll, abrupt):
+def test_debugger(root, exe, dll, mode):
     marker = root / 'shutdown.txt'
     marker.unlink(missing_ok=True)
     command = [exe, '-once', '-inject=' + str(dll)]
-    if abrupt:
+    if mode == 'abrupt':
         command.append('+pyDebugForwardOutput=1')
     process = subprocess.Popen(command, cwd=root)
     try:
@@ -142,6 +142,20 @@ def test_debugger(root, exe, dll, abrupt):
                 client.request('setExceptionBreakpoints', filters=['unhandled'])
                 client.request('configurationDone')
                 tid = client.stop('entry')
+                if mode in ('drain', 'stalled'):
+                    # Stay connected through Py_Finalize. A slow client must
+                    # not prevent process exit, even with a full send buffer.
+                    if mode == 'stalled':
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+                    client.request('continue', threadId=tid)
+                    if mode == 'drain':
+                        while 'last line\n' not in client.output:
+                            client.read()
+                        assert client.output.count('x' * 16384 + '\n') == 16
+                    assert process.wait(timeout=10) == 0
+                    assert marker.exists(), 'shutdown did not run'
+                    return
+
                 source = {'path': str(root / 'admin' / 'default.py')}
 
                 def set_breakpoints(*items):
@@ -178,7 +192,7 @@ def test_debugger(root, exe, dll, abrupt):
                 # The caught exception must not stop us before the last line.
                 frames = resume('breakpoint', 'last')
                 assert client.locals(frames[0])['x']['value'] == '3'
-                if not abrupt:
+                if mode == 'disconnect':
                     client.request('disconnect')
         assert process.wait(timeout=10) == 0
         assert marker.exists(), 'shutdown did not run'
@@ -218,9 +232,18 @@ def main(artifacts, runtime, stdlib):
             write_admin(ADMIN + '\ndef %s():\n    raise RuntimeError("expected")\n' % stage)
             assert once() == 1, stage
         write_admin(ADMIN + OUTPUT_INIT)
-        for abrupt in (False, True):
-            test_debugger(root, exe, dll, abrupt)
-        print('Simulator exit codes, debugger output and both disconnect paths passed.')
+        for mode in ('disconnect', 'abrupt'):
+            test_debugger(root, exe, dll, mode)
+        for mode, count in (('drain', 16), ('stalled', 256)):
+            write_admin(ADMIN + """
+def shutdown():
+    import sys
+    open('shutdown.txt', 'w').close()
+    sys.stdout.write(('x' * 16384 + '\\n') * %d)
+    sys.stdout.write('last line')
+""" % count)
+            test_debugger(root, exe, dll, mode)
+        print('Simulator exit codes, output, disconnects and connected shutdown passed.')
 
 
 if __name__ == '__main__':

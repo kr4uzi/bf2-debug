@@ -1,6 +1,7 @@
 #include "debug_server.h"
 #include "debugger.h"
 #include "debugger_session.h"
+#include <chrono>
 #include <deque>
 #include <format>
 #include <iostream>
@@ -10,11 +11,12 @@ using namespace bf2py;
 using asio::ip::tcp;
 using nlohmann::json;
 
-namespace {
+namespace bf2py {
 	// The socket, sequence counter and outgoing buffers belong exclusively
 	// to the one io_context runner. Output also arrives from console readers.
-	struct connection : std::enable_shared_from_this<connection> {
+	struct debug_server::connection : std::enable_shared_from_this<debug_server::connection> {
 		tcp::socket socket;
+		asio::steady_timer deadline{socket.get_executor()};
 		std::deque<std::string> pending;
 		int sequence = 0;
 		bool closing = false;
@@ -25,6 +27,24 @@ namespace {
 			closing = true;
 			asio::error_code ignored;
 			socket.close(ignored);
+			deadline.cancel();
+		}
+
+		void finish() {
+			if (closing)
+				return;
+			closing = true;
+			if (pending.empty()) {
+				close();
+				return;
+			}
+
+			// Flush queued packets, but do not let a stalled client hold up BF2.
+			deadline.expires_after(std::chrono::seconds(1));
+			deadline.async_wait([self = shared_from_this()](asio::error_code ec) {
+				if (!ec)
+					self->close();
+			});
 		}
 
 		void send(json packet) {
@@ -76,9 +96,11 @@ namespace {
 
 asio::awaitable<void> debug_server::run()
 {
-	tcp::acceptor acceptor(_ctx, {asio::ip::address_v4::loopback(), 5678});
-	for (;;) {
-		auto peer = std::make_shared<connection>(co_await acceptor.async_accept(asio::use_awaitable));
+	while (_acceptor.is_open()) {
+		auto peer = std::make_shared<connection>(co_await _acceptor.async_accept(asio::use_awaitable));
+		if (!_acceptor.is_open())
+			co_return;
+		_peer = peer;
 		auto session = std::make_shared<debugger_session>(_debugger, [this, weak = std::weak_ptr(peer)](json packet) {
 			if (auto target = weak.lock()) {
 				asio::post(_ctx, [target, packet = std::move(packet)]() mutable {
@@ -90,11 +112,7 @@ asio::awaitable<void> debug_server::run()
 			co_await peer->read(*session);
 			// The disconnect acknowledgement is already posted. Flush it
 			// before closing, without holding up the Python thread.
-			asio::post(_ctx, [peer] {
-				peer->closing = true;
-				if (peer->pending.empty())
-					peer->close();
-			});
+			asio::post(_ctx, [peer] { peer->finish(); });
 		} catch (const std::exception&) {
 			// Includes EOF, a cancelled read after a write error, and bad JSON.
 			peer->close();
@@ -105,9 +123,20 @@ asio::awaitable<void> debug_server::run()
 
 void debug_server::start()
 {
+	if (_runner.joinable())
+		return;
+	_ctx.restart();
+	try {
+		_acceptor = tcp::acceptor(_ctx, {asio::ip::address_v4::loopback(), 5678});
+	} catch (const std::exception& e) {
+		_debugger.detach();
+		std::println(stderr, "Debugger listener failed: {}", e.what());
+		return;
+	}
+
 	asio::co_spawn(_ctx, run(), [this](std::exception_ptr error) {
 		_debugger.detach();
-		if (error) {
+		if (error && _acceptor.is_open()) {
 			try {
 				std::rethrow_exception(error);
 			} catch (const std::exception& e) {
@@ -120,8 +149,16 @@ void debug_server::start()
 
 void debug_server::stop()
 {
-	_ctx.stop();
-	if (_runner.joinable())
+	if (_runner.joinable()) {
+		// The console readers have posted their final output. Let the context
+		// run until the listener and the last connection have both closed.
+		asio::post(_ctx, [this] {
+			asio::error_code ignored;
+			_acceptor.close(ignored);
+			if (auto peer = _peer.lock())
+				peer->finish();
+		});
 		_runner.join();
+	}
 	_debugger.detach();
 }
