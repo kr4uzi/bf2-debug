@@ -30,21 +30,27 @@ namespace bf2py {
 			deadline.cancel();
 		}
 
+		void shutdown_send() {
+			// A completed async_write can still have bytes queued in Winsock.
+			// Send FIN and keep the read side alive until peer EOF or timeout.
+			asio::error_code ec;
+			socket.shutdown(tcp::socket::shutdown_send, ec);
+			if (ec)
+				close();
+		}
+
 		void finish() {
 			if (closing)
 				return;
 			closing = true;
-			if (pending.empty()) {
-				close();
-				return;
-			}
-
 			// Flush queued packets, but do not let a stalled client hold up BF2.
 			deadline.expires_after(std::chrono::seconds(1));
 			deadline.async_wait([self = shared_from_this()](asio::error_code ec) {
 				if (!ec)
 					self->close();
 			});
+			if (pending.empty())
+				shutdown_send();
 		}
 
 		void send(json packet) {
@@ -66,7 +72,7 @@ namespace bf2py {
 					else if (!self->pending.empty())
 						self->write();
 					else if (self->closing)
-						self->close();
+						self->shutdown_send();
 				});
 		}
 
@@ -113,10 +119,11 @@ asio::awaitable<void> debug_server::run()
 			// The disconnect acknowledgement is already posted. Flush it
 			// before closing, without holding up the Python thread.
 			asio::post(_ctx, [peer] { peer->finish(); });
+			co_await peer->socket.async_wait(tcp::socket::wait_read, asio::use_awaitable);
 		} catch (const std::exception&) {
 			// Includes EOF, a cancelled read after a write error, and bad JSON.
-			peer->close();
 		}
+		peer->close();
 		_debugger.detach();
 	}
 }

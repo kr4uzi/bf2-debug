@@ -152,6 +152,8 @@ def test_debugger(root, exe, dll, mode):
                         while 'last line\n' not in client.output:
                             client.read()
                         assert client.output.count('x' * 16384 + '\n') == 16
+                        assert client.stream.read(1) == b'', 'expected an orderly TCP shutdown'
+                        sock.shutdown(socket.SHUT_WR)
                     assert process.wait(timeout=10) == 0
                     assert marker.exists(), 'shutdown did not run'
                     return
