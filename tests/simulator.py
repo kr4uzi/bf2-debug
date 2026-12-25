@@ -1,4 +1,4 @@
-"""End-to-end test with stock x86 CPython, the built DLL and a tiny mock BF2 mod."""
+"""End-to-end test with the original BF2 runtime or stock x86 CPython, the built DLL and a tiny mock BF2 mod."""
 from pathlib import Path
 import json
 import shutil
@@ -204,15 +204,20 @@ def test_debugger(root, exe, dll, mode):
             process.wait()
 
 
-def main(artifacts, runtime, stdlib):
+def main(artifacts, runtime, stdlib=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         exe = Path(shutil.copy(artifacts / 'debug-test.exe', root))
         dll = Path(shutil.copy(next(artifacts.glob('bf2py*-debug.dll')), root))
-        shutil.copy(runtime, root / 'dice_py.dll')
-        with zipfile.ZipFile(root / 'pylib-2.3.4.zip', 'w') as archive:
-            for source in stdlib.rglob('*.py'):
-                archive.write(source, source.relative_to(stdlib).as_posix())
+        if stdlib is None:
+            # Keep DICE's compressed ZIP and both runtime dependencies intact.
+            for name in ('dice_py.dll', 'MSVCR71.dll', 'zlib122.dll', 'pylib-2.3.4.zip'):
+                shutil.copy(runtime / name, root)
+        else:
+            shutil.copy(runtime, root / 'dice_py.dll')
+            with zipfile.ZipFile(root / 'pylib-2.3.4.zip', 'w') as archive:
+                for source in stdlib.rglob('*.py'):
+                    archive.write(source, source.relative_to(stdlib).as_posix())
         (root / 'python/bf2').mkdir(parents=True)
         (root / 'python/bf2/__init__.py').write_text(BF2)
         (root / 'admin').mkdir()
@@ -249,4 +254,9 @@ def shutdown():
 
 
 if __name__ == '__main__':
-    main(*map(Path, sys.argv[1:]))
+    if sys.argv[2:] == ['--bf2']:
+        from originals import original_runtime  # bf2-python/tests on PYTHONPATH
+        with original_runtime('download') as runtime:
+            main(Path(sys.argv[1]), runtime)
+    else:
+        main(*map(Path, sys.argv[1:]))

@@ -69,6 +69,23 @@ jobs:
           copy bin\launcher.exe artifacts\ || exit /b 1
           copy bin\debug-test.exe artifacts\ || exit /b 1
 
+      - name: Get the pinned BF2 installer reader
+        if: matrix.python == '2.3.4'
+        uses: actions/checkout@v6
+        with:
+          repository: kr4uzi/bf2-python
+          ref: 9d87d0842f32cbfbffd3d63f1605e2cdebdbd725
+          path: bf2-python
+          sparse-checkout: tests/originals.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Exercise the simulator and DAP on the original DICE Python 2.3.4
+        if: matrix.python == '2.3.4'
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bf2-python/tests
+        run: python tests/simulator.py artifacts --bf2
+
       - name: Exercise the simulator and DAP on stock 32-bit CPython
         if: matrix.python == '2.7.18'
         shell: pwsh
